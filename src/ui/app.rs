@@ -1,0 +1,262 @@
+use super::{
+    quickbar::{Action, QuickBar},
+    session_tab::{report, SessionTab},
+};
+use eframe::egui;
+use serialkit::{
+    config::{AppConfig, QuickButton, SessionConfig},
+    session::{Command, SessionEvent, SessionId, SessionManager, SessionState},
+};
+use std::{fs, path::PathBuf};
+
+pub struct SerialKit {
+    cfg_path: Option<PathBuf>,
+    tabs: Vec<SessionTab>,
+    active: usize,
+    quick_buttons: Vec<QuickButton>,
+    quick_bar: QuickBar,
+    manager: SessionManager,
+    ports: Vec<String>,
+    notice: String,
+}
+
+pub(super) fn refresh_ports(ports: &mut Vec<String>, notice: &mut String) {
+    match serialport::available_ports() {
+        Ok(list) => {
+            *ports = list.into_iter().map(|p| p.port_name).collect();
+            ports.sort_unstable();
+        }
+        Err(e) => *notice = format!("枚举串口失败：{e}"),
+    }
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    let paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"]
+    } else if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
+        ]
+    };
+    if let Some(data) = paths.iter().find_map(|p| fs::read(p).ok()) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("system-cjk".into(), egui::FontData::from_owned(data).into());
+        for fallbacks in fonts.families.values_mut() {
+            fallbacks.push("system-cjk".into());
+        }
+        ctx.set_fonts(fonts);
+    }
+}
+
+impl SerialKit {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        let ctx = cc.egui_ctx.clone();
+        let mut notice = String::new();
+        let cfg_path = AppConfig::path()
+            .map_err(|e| {
+                notice = format!("无法定位配置文件：{e}");
+            })
+            .ok();
+        let mut cfg = cfg_path
+            .as_deref()
+            .and_then(|path| {
+                AppConfig::load(path)
+                    .map_err(|e| {
+                        notice = format!("加载配置失败：{e}");
+                    })
+                    .ok()
+            })
+            .unwrap_or_default();
+        if cfg.sessions.is_empty() {
+            cfg.sessions.push(SessionConfig::default());
+        }
+        let mut ports = Vec::new();
+        refresh_ports(&mut ports, &mut notice);
+        Self {
+            cfg_path,
+            tabs: cfg.sessions.into_iter().map(SessionTab::new).collect(),
+            active: 0,
+            quick_buttons: cfg.quick_buttons,
+            quick_bar: QuickBar::default(),
+            manager: SessionManager::new(move || ctx.request_repaint()),
+            ports,
+            notice,
+        }
+    }
+    fn save_config(&mut self) {
+        if let Some(path) = &self.cfg_path {
+            let config = AppConfig {
+                sessions: self.tabs.iter().map(|t| t.cfg.clone()).collect(),
+                quick_buttons: self.quick_buttons.clone(),
+            };
+            if let Err(e) = config.save(path) {
+                self.notice = format!("保存配置失败：{e}");
+            }
+        }
+    }
+    fn tab(&mut self, id: SessionId) -> Option<&mut SessionTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == Some(id))
+    }
+    fn events(&mut self) {
+        // The worker wakes egui after sending; no animation or idle polling.
+        while let Some(event) = self.manager.try_event() {
+            match event {
+                SessionEvent::Rx { id, data, .. } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.rx.push(&data);
+                    }
+                }
+                SessionEvent::Transfer { id, progress } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.transfer.progress(progress);
+                    }
+                }
+                SessionEvent::TransferDone { id } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.transfer.finish("传输完成".into());
+                    }
+                    self.notice = "传输完成".into();
+                }
+                SessionEvent::TransferFailed { id, msg } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.transfer.finish(msg.clone());
+                    }
+                    self.notice = format!("传输未完成：{msg}");
+                }
+                SessionEvent::LogChanged { id, enabled } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.logging = enabled;
+                    }
+                }
+                SessionEvent::Closed { id } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.id = None;
+                        tab.logging = false;
+                    }
+                }
+                SessionEvent::Error { msg, .. } => self.notice = msg,
+                SessionEvent::Opened { .. } | SessionEvent::Tx { .. } => {}
+            }
+        }
+    }
+    fn quick_send(&mut self, button: QuickButton) {
+        let id = if let Some(target) = &button.target {
+            self.tabs
+                .iter()
+                .filter_map(|tab| tab.id.map(|id| (&tab.cfg.port.port_name, id)))
+                .find(|(port, _)| {
+                    if cfg!(windows) {
+                        port.eq_ignore_ascii_case(target)
+                    } else {
+                        *port == target
+                    }
+                })
+                .map(|(_, id)| id)
+        } else {
+            self.tabs[self.active].id
+        };
+        let Some(id) = id else {
+            self.notice = "快捷按钮的目标串口未打开".into();
+            return;
+        };
+        let data = match button.bytes() {
+            Ok(data) => data,
+            Err(e) => {
+                self.notice = e.to_string();
+                return;
+            }
+        };
+        match self.manager.state(id) {
+            Some(SessionState::Transferring) => self.quick_bar.warn(id, data),
+            Some(SessionState::Open) => report(
+                self.manager.route(id, Command::Send(data)),
+                &mut self.notice,
+            ),
+            _ => self.notice = "目标串口未就绪".into(),
+        }
+    }
+}
+
+impl eframe::App for SerialKit {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.events();
+        let mut changed = false;
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let name = &tab.cfg.port.port_name;
+                    let status = match tab.id.and_then(|id| self.manager.state(id)) {
+                        Some(SessionState::Transferring) => " ↑",
+                        Some(SessionState::Open) => " ●",
+                        Some(_) => " …",
+                        None => "",
+                    };
+                    let title = if name.is_empty() {
+                        format!("会话 {}{status}", i + 1)
+                    } else {
+                        format!("{name}{status}")
+                    };
+                    if ui.selectable_label(self.active == i, title).clicked() {
+                        self.active = i;
+                    }
+                }
+                if ui.button("新建会话").clicked() {
+                    self.active = self.tabs.len();
+                    self.tabs.push(SessionTab::new(SessionConfig::default()));
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.tabs[self.active].id.is_none() && self.tabs.len() > 1,
+                        egui::Button::new("移除标签"),
+                    )
+                    .clicked()
+                {
+                    self.tabs.remove(self.active);
+                    self.active = self.active.min(self.tabs.len() - 1);
+                    changed = true;
+                }
+            });
+            ui.separator();
+            match self.quick_bar.show(ui, &mut self.quick_buttons) {
+                Some(Action::Send(button)) => self.quick_send(button),
+                Some(Action::Confirm(id, data)) => report(
+                    self.manager.route(id, Command::Send(data)),
+                    &mut self.notice,
+                ),
+                Some(Action::Changed) => changed = true,
+                None => {}
+            }
+        });
+        egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
+            ui.label(if self.notice.is_empty() {
+                "就绪"
+            } else {
+                &self.notice
+            });
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.push_id(self.active, |ui| {
+                changed |= self.tabs[self.active].show(
+                    ui,
+                    &mut self.manager,
+                    &mut self.ports,
+                    &mut self.notice,
+                );
+            });
+        });
+        if changed {
+            self.save_config();
+        }
+    }
+}

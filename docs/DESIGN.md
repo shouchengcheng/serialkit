@@ -1,0 +1,146 @@
+# serialkit 设计文档 v0.1
+
+## 1. 需求合理性评估
+
+| # | 需求 | 结论 | 说明 / 需要补充的约定 |
+|---|---|---|---|
+| R1 | 多串口同时打开、参数各自独立 | 合理，必须做 | 每个串口一个“会话”，各自一个 I/O 线程，各自的配置，互不共享状态。同一个物理口不能被两个会话同时打开（操作系统会拒绝），UI 要把错误提示出来 |
+| R2 | 每个串口独立日志、带时间戳、路径各自选、追加写 | 合理 | 时间戳“按条”的粒度要约定：串口是字节流，没有“条”。做法：按换行切分（`\n`）；超过 **N ms 空闲**（默认 50 ms）也切一条，这样没有换行的 HEX 数据也有时间戳。文件格式：`[2026-11-30 14:56:01.123] RX: ...`。TX 是否写日志做成可选（默认写，标 `TX`） |
+| R3 | Xmodem-1K 固件上传 | 合理 | 方向：**PC 下发到设备**，PC 是发送方，设备（bootloader）是接收方。只实现发送方，不做 PC 接收。流程：等设备发 `C` 开始，PC 用 STX 发 1024 字节的块，每块等 ACK，收到 NAK 就重发，发完后发 EOT。支持 CRC16，1024 字节块，最后不足一块用 0x1A 填满；同时兼容接收方只支持 128 字节块的情况（回退）。传输期间这个会话的终端暂停显示，接收线程交给协议使用，其它串口不受影响。可以取消，并显示进度 |
+| R4 | 自定义快捷按钮绑定命令 | 合理 | 需要约定“对应串口”：按钮发送到**当前活动的会话**（默认），也可以在按钮里写死目标串口。命令支持文本（可选追加 `\r\n`）和 HEX 两种格式。按钮配置存 TOML，重启后还在 |
+| R5 | 文本/HEX 切换、实时显示、清屏 | 合理，基础功能 | 显示缓冲有上限（默认 2 MB 环形），超出丢弃最旧的数据，日志文件不受影响 |
+
+没有不合理或相互冲突的需求。唯一需要注意的是 R3 和 R1/R2 的交互：传输期间，这个会话的 RX 数据流归协议所有，日志只记录“开始传输/结束传输”的事件，不记录协议字节（否则会把握手字节当成日志）。
+
+**R6（新增）传输期间允许用快捷按钮下发命令**：
+- 发往**其它串口**的命令：不受影响，照常发送（每个会话有自己的线程）。
+- 发往**正在传输的串口**的命令：Xmodem 是严格的“发一块→等 ACK”应答协议，任意时刻插入字节都会被 bootloader 当成坏包。所以命令不会立刻写出，而是先放进这个会话的待发队列，等**收到某块的 ACK 之后、发下一块之前**写出（这是协议里唯一的空档）。命令写出后照常发下一块；如果设备因此回 NAK，就按正常重传处理，不算失败。
+- 风险：有的 bootloader 会把这些额外字节当成下一块的开头，导致多次 NAK 甚至 CAN。所以 UI 在传输期间点这个串口的按钮时会提示“命令将在块间插入，可能干扰传输”，日志里记 `TX(传输中)`。
+- 传输期间设备对命令的回复会被协议读走，不会显示；如果要看回复，等传输结束再发。
+
+## 2. 实施难度评估
+
+| 模块 | 难度 | 风险点 |
+|---|---|---|
+| 串口会话（多线程收发） | 中 | 线程退出、拔线后报错处理、读超时要设短（10 ms）避免 CPU 空转 |
+| 日志（时间戳切分、追加） | 低 | 用 `BufWriter`，定时 flush（1 s）防止丢数据 |
+| Xmodem-1K 发送 | 中 | 超时重传、NAK/CAN 处理、首字符 `C` 和 NAK 协商；纯逻辑可以单元测试（用模拟串口） |
+| 快捷按钮 + 配置持久化 | 低 | HEX 字符串解析容错 |
+| GUI（egui 多标签页） | 中 | 大量数据时的渲染性能：只渲染可见行 |
+| 跨平台 | 低-中 | Linux 需要 libudev；macOS 用 `/dev/cu.*` |
+
+整体工作量：约 2,000 行 Rust，核心逻辑可以单测，GUI 需要人工验证。
+
+## 3. 架构
+
+### 3.1 分层原则
+
+```
+┌──────────────── ui（egui，只做展示和交互）────────────────┐
+│ app.rs  session_tab.rs  quickbar.rs  dialogs.rs            │
+└──────────────┬───────────────────────────▲────────────────┘
+        Command (mpsc)                SessionEvent (mpsc)
+┌──────────────▼───────────────────────────┴────────────────┐
+│ core（与 GUI 无关，可单测）                                 │
+│  session/   SessionManager → Session(worker 线程)           │
+│  transport/ trait Transport  ← SerialTransport / MockTransport │
+│  protocol/  trait FileTransfer ← Xmodem1k                   │
+│  log/       LogSink（时间戳切分 + 追加写）                    │
+│  view/      RxBuffer（环形）+ 文本/HEX 格式化                │
+│  config/    AppConfig / PortConfig / QuickButton（TOML）     │
+└───────────────────────────────────────────────────────────┘
+```
+
+- **UI 线程从不直接读写串口**，只通过 channel 发 `Command`，收 `SessionEvent`（符合 AGENTS.md 的约束）。
+- **`Transport` trait** 屏蔽串口：以后加 TCP/Telnet/SSH 只需要新增一个实现。
+- **`FileTransfer` trait** 屏蔽协议：以后加 Ymodem/Zmodem 只需要新增一个实现。
+- 核心逻辑全部放在 `lib.rs` 下，`main.rs` 只负责启动 GUI，方便测试和以后做 CLI。
+
+### 3.2 目录
+
+```
+src/
+  main.rs                 启动 eframe
+  lib.rs                  导出 core 模块
+  config/mod.rs           PortConfig, LogConfig, QuickButton, AppConfig（serde+TOML）
+  transport/mod.rs        trait Transport
+  transport/serial.rs     SerialTransport（serialport crate）
+  transport/mock.rs       MockTransport（测试用，内存回环/脚本应答）
+  session/mod.rs          SessionId, Command, SessionEvent, SessionState
+  session/worker.rs       每个会话的 I/O 线程主循环
+  session/manager.rs      SessionManager：创建/关闭/路由命令
+  log/mod.rs              LogSink：行切分器 + 追加写文件
+  protocol/mod.rs         trait FileTransfer, Progress
+  protocol/xmodem.rs      Xmodem-1K 发送状态机 + CRC16
+  view/mod.rs             RxBuffer（有上限）, DisplayMode{Text,Hex}, 格式化
+  ui/app.rs               顶层：会话标签页、新建会话、全局快捷栏
+  ui/session_tab.rs       单会话面板：参数、接收区、发送框、日志设置
+  ui/quickbar.rs          快捷按钮栏 + 编辑对话框
+  ui/transfer.rs          Xmodem 上传对话框 + 进度条
+```
+
+### 3.3 关键接口
+
+```rust
+// transport
+pub trait Transport: Send {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>; // 超时返回 Ok(0)
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
+    fn set_timeout(&mut self, t: Duration) -> io::Result<()>;
+}
+
+// session
+pub enum Command { Send(Vec<u8>), StartTransfer{path: PathBuf}, CancelTransfer,
+                   SetLog(Option<LogConfig>), Close }
+pub enum SessionEvent { Rx{id, data: Vec<u8>, ts}, Tx{id, data, ts},
+                        Transfer{id, progress: Progress}, Error{id, msg}, Closed{id} }
+
+// protocol
+pub trait FileTransfer {
+    fn send(&mut self, t: &mut dyn Transport, data: &[u8],
+            cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<(), XferError>;
+}
+
+// log
+pub struct LogSink { /* BufWriter<File>, 行缓冲, 上次收到数据的时间 */ }
+impl LogSink {
+    pub fn open(cfg: &LogConfig) -> io::Result<Self>;       // OpenOptions::append
+    pub fn feed(&mut self, dir: Dir, data: &[u8], now: DateTime<Local>);
+    pub fn tick(&mut self, now: DateTime<Local>);            // 空闲切行 + 定时 flush
+}
+```
+
+### 3.4 线程模型
+
+- 每个会话一个 worker 线程：循环 `try_recv` 处理命令 → `read`（10 ms 超时）→ 有数据时写日志并发送 `Rx` 事件 → `tick()`。
+- Xmodem 在 worker 线程内同步执行（此时它独占 transport），通过 `AtomicBool` 取消，进度通过事件回传。
+- 传输期间 worker 照常接收 `Command::Send`，放进待发队列；`FileTransfer::send` 多一个参数 `inject: &mut dyn FnMut() -> Option<Vec<u8>>`，协议在每次收到 ACK 后调用它，把队列里的命令写出，再发下一块（R6）。
+- UI 每帧把所有事件读完，有数据时 `ctx.request_repaint()`；空闲时不重绘，CPU 接近 0。
+
+### 3.5 依赖（控制体积）
+
+`serialport`, `eframe`（glow 后端）, `rfd`（文件对话框）, `chrono`, `serde`+`toml`。不引入异步运行时。
+
+## 4. 扩展点
+
+| 以后的需求 | 改动位置 |
+|---|---|
+| TCP/Telnet/SSH | 新增 `transport/*.rs` |
+| Ymodem/Zmodem | 新增 `protocol/*.rs` |
+| 脚本/定时发送 | 新增 `Command::Schedule`，worker 内处理 |
+| ANSI 颜色 | `view/` 增加解析器 |
+| CLI 模式 | 新增 `bin/`，复用 `lib.rs` |
+
+## 5. 验证计划
+
+- 单元测试：CRC16 已知向量；Xmodem 状态机用 MockTransport 模拟 `C`/ACK/NAK/CAN；LogSink 换行切分与空闲切分；HEX 解析；RxBuffer 上限；配置 TOML 往返。
+- 集成：MockTransport 回环会话的收发。
+- 手工：在虚拟串口对（com0com / socat）上，两个会话对发 + 用 `lrzsz`/`rx` 接收验证 Xmodem。
+
+## 6. 实施顺序
+
+1. config + transport + view + log（纯逻辑 + 测试）
+2. protocol/xmodem（+ Mock 测试）
+3. session worker/manager
+4. ui（标签页、接收区、快捷栏、传输对话框）
+5. README/AGENTS 更新，`cargo test` + `cargo clippy` + release 构建

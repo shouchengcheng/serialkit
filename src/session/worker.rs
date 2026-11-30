@@ -1,0 +1,311 @@
+use super::{Command, SessionEvent, SessionId};
+use crate::{
+    config::LogConfig,
+    log::{Dir, LogSink},
+    protocol::{xmodem::Xmodem1k, FileTransfer},
+    transport::Transport,
+};
+use chrono::Local;
+use std::{
+    collections::VecDeque,
+    fs, io,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
+    time::Duration,
+};
+
+pub(super) const TIMEOUT: Duration = Duration::from_millis(10);
+const READ_SIZE: usize = 4096;
+
+pub(super) struct Flags {
+    pub cancel: AtomicBool,
+    pub close: AtomicBool,
+}
+
+pub(super) struct Emitter {
+    id: SessionId,
+    tx: mpsc::Sender<SessionEvent>,
+    pending_rx: Arc<AtomicUsize>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    rx_overflow: AtomicBool,
+}
+impl Emitter {
+    pub fn new(
+        id: SessionId,
+        tx: mpsc::Sender<SessionEvent>,
+        pending_rx: Arc<AtomicUsize>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            id,
+            tx,
+            pending_rx,
+            wake,
+            rx_overflow: AtomicBool::new(false),
+        }
+    }
+    fn emit(&self, event: SessionEvent) {
+        if self.tx.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+    fn error(&self, message: impl Into<String>) {
+        self.emit(SessionEvent::Error {
+            id: self.id,
+            msg: message.into(),
+        });
+    }
+    fn receive(&self, data: &[u8], ts: chrono::DateTime<Local>) {
+        // Bound queued UI data as well as the rendered ring; logging continues losslessly.
+        if self
+            .pending_rx
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 512).then_some(n + 1)
+            })
+            .is_err()
+        {
+            if !self.rx_overflow.swap(true, Ordering::Relaxed) {
+                self.error("界面接收队列已满，部分数据显示被丢弃");
+            }
+            return;
+        }
+        self.rx_overflow.store(false, Ordering::Relaxed);
+        if self
+            .tx
+            .send(SessionEvent::Rx {
+                id: self.id,
+                data: data.to_vec(),
+                ts,
+            })
+            .is_ok()
+        {
+            (self.wake)();
+        } else {
+            self.pending_rx.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct Worker {
+    commands: mpsc::Receiver<Command>,
+    flags: Arc<Flags>,
+    events: Emitter,
+    log: Option<LogSink>,
+    deferred: VecDeque<Command>,
+}
+pub(super) fn run(
+    open: impl FnOnce() -> io::Result<Box<dyn Transport>>,
+    commands: mpsc::Receiver<Command>,
+    flags: Arc<Flags>,
+    events: Emitter,
+) {
+    let mut w = Worker {
+        commands,
+        flags,
+        events,
+        log: None,
+        deferred: VecDeque::new(),
+    };
+    let id = w.events.id;
+    if !w.flags.close.load(Ordering::Relaxed) {
+        match open().and_then(|mut t| {
+            t.set_timeout(TIMEOUT)?;
+            Ok(t)
+        }) {
+            Ok(mut transport) => {
+                w.events.emit(SessionEvent::Opened { id });
+                if let Err(e) = w.run(transport.as_mut()) {
+                    w.events.error(e.to_string());
+                }
+            }
+            Err(e) => w.events.error(format!("无法打开串口：{e}")),
+        }
+    }
+    w.with_log(|log| log.finish(Local::now()));
+    w.events.emit(SessionEvent::Closed { id });
+}
+
+fn with_log(
+    log: &mut Option<LogSink>,
+    events: &Emitter,
+    f: impl FnOnce(&mut LogSink) -> io::Result<()>,
+) {
+    if let Some(Err(e)) = log.as_mut().map(f) {
+        *log = None;
+        events.error(format!("日志写入失败：{e}"));
+        events.emit(SessionEvent::LogChanged {
+            id: events.id,
+            enabled: false,
+        });
+    }
+}
+
+impl Worker {
+    fn with_log(&mut self, f: impl FnOnce(&mut LogSink) -> io::Result<()>) {
+        with_log(&mut self.log, &self.events, f);
+    }
+    fn set_log(&mut self, cfg: Option<LogConfig>) {
+        self.with_log(|log| log.finish(Local::now()));
+        self.log = cfg.and_then(|cfg| match LogSink::open(&cfg) {
+            Ok(log) => Some(log),
+            Err(e) => {
+                self.events.error(format!("无法打开日志：{e}"));
+                None
+            }
+        });
+        self.events.emit(SessionEvent::LogChanged {
+            id: self.events.id,
+            enabled: self.log.is_some(),
+        });
+    }
+    fn run(&mut self, t: &mut dyn Transport) -> io::Result<()> {
+        let mut buf = [0; READ_SIZE];
+        while !self.flags.close.load(Ordering::Relaxed) {
+            // Process a bounded batch so busy TX does not starve RX.
+            for _ in 0..32 {
+                if self.flags.close.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let cmd = match self
+                    .deferred
+                    .pop_front()
+                    .map_or_else(|| self.commands.try_recv(), Ok)
+                {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                };
+                match cmd {
+                    Command::Close => return Ok(()),
+                    Command::Send(data) => {
+                        t.write_all(&data)?;
+                        transmit(&mut self.log, &self.events, data, false);
+                    }
+                    Command::SetLog(cfg) => self.set_log(cfg),
+                    Command::StartTransfer { path } => self.transfer(t, &path),
+                    Command::CancelTransfer => self.flags.cancel.store(true, Ordering::Relaxed),
+                }
+            }
+            if self.flags.close.load(Ordering::Relaxed) {
+                break;
+            }
+            let n = t.read(&mut buf)?;
+            let now = Local::now();
+            if n != 0 {
+                self.with_log(|log| log.feed(Dir::Rx, &buf[..n], now));
+                self.events.receive(&buf[..n], now);
+            } else if self.log.is_some() {
+                self.with_log(|log| log.tick(now));
+            }
+        }
+        Ok(())
+    }
+    fn transfer(&mut self, t: &mut dyn Transport, path: &Path) {
+        let id = self.events.id;
+        self.with_log(|log| log.event(&format!("开始传输：{}", path.display()), Local::now()));
+        let result = fs::read(path)
+            .map_err(|e| format!("无法读取固件：{e}"))
+            .and_then(|data| {
+                let next_is_injection = AtomicBool::new(false);
+                let events = &self.events;
+                let mut t = TransferIo {
+                    inner: t,
+                    next_is_injection: &next_is_injection,
+                    log: &mut self.log,
+                    events,
+                };
+                let total = data.len();
+                events.emit(SessionEvent::Transfer {
+                    id,
+                    progress: crate::protocol::Progress { sent: 0, total },
+                });
+                Xmodem1k
+                    .send(
+                        &mut t,
+                        &data,
+                        &self.flags.cancel,
+                        &mut |progress| events.emit(SessionEvent::Transfer { id, progress }),
+                        &mut || {
+                            if self.flags.close.load(Ordering::Relaxed)
+                                || self.flags.cancel.load(Ordering::Relaxed)
+                            {
+                                return None;
+                            }
+                            while let Ok(command) = self.commands.try_recv() {
+                                match command {
+                                    Command::Send(data) => {
+                                        next_is_injection.store(true, Ordering::Relaxed);
+                                        return Some(data);
+                                    }
+                                    other => self.deferred.push_back(other),
+                                }
+                            }
+                            None
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+            });
+        self.with_log(|log| {
+            let msg = match &result {
+                Ok(()) => "结束传输：成功".into(),
+                Err(e) => format!("结束传输：{e}"),
+            };
+            log.event(&msg, Local::now())
+        });
+        self.events.emit(match result {
+            Ok(()) => SessionEvent::TransferDone { id },
+            Err(msg) => SessionEvent::TransferFailed { id, msg },
+        });
+    }
+}
+
+fn transmit(log: &mut Option<LogSink>, events: &Emitter, data: Vec<u8>, during_transfer: bool) {
+    let ts = Local::now();
+    with_log(log, events, |log| {
+        log.feed(
+            if during_transfer {
+                Dir::TransferTx
+            } else {
+                Dir::Tx
+            },
+            &data,
+            ts,
+        )
+    });
+    events.emit(SessionEvent::Tx {
+        id: events.id,
+        data,
+        ts,
+        during_transfer,
+    });
+}
+
+struct TransferIo<'a> {
+    inner: &'a mut dyn Transport,
+    next_is_injection: &'a AtomicBool,
+    log: &'a mut Option<LogSink>,
+    events: &'a Emitter,
+}
+impl Transport for TransferIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        if self.log.is_some() {
+            with_log(self.log, self.events, |log| log.tick(Local::now()));
+        }
+        result
+    }
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        let injected = self.next_is_injection.swap(false, Ordering::Relaxed);
+        self.inner.write_all(data)?;
+        if injected {
+            transmit(self.log, self.events, data.to_vec(), true);
+        }
+        Ok(())
+    }
+    fn set_timeout(&mut self, t: Duration) -> io::Result<()> {
+        self.inner.set_timeout(t)
+    }
+}
