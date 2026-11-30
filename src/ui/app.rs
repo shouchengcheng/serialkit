@@ -227,17 +227,22 @@ impl eframe::App for SerialKit {
                     changed = true;
                 }
             });
-            ui.separator();
-            match self.quick_bar.show(ui, &mut self.quick_buttons) {
-                Some(Action::Send(button)) => self.quick_send(button),
-                Some(Action::Confirm(id, data)) => report(
-                    self.manager.route(id, Command::Send(data)),
-                    &mut self.notice,
-                ),
-                Some(Action::Changed) => changed = true,
-                None => {}
-            }
         });
+        egui::SidePanel::right("quickbar")
+            .resizable(true)
+            .default_width(160.0)
+            .min_width(110.0)
+            .show(ctx, |ui| {
+                match self.quick_bar.show(ui, &mut self.quick_buttons) {
+                    Some(Action::Send(button)) => self.quick_send(button),
+                    Some(Action::Confirm(id, data)) => report(
+                        self.manager.route(id, Command::Send(data)),
+                        &mut self.notice,
+                    ),
+                    Some(Action::Changed) => changed = true,
+                    None => {}
+                }
+            });
         egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
             ui.label(if self.notice.is_empty() {
                 "就绪"

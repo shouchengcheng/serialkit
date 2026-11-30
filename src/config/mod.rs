@@ -68,15 +68,63 @@ pub struct QuickButton {
     pub target: Option<String>,
 }
 impl QuickButton {
-    pub fn bytes(&self) -> Result<Vec<u8>, crate::view::HexError> {
+    /// 文本格式支持反斜杠转义：`\r \n \t \0 \\ \" \' \xHH`。
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
         let mut bytes = match self.format {
-            PayloadFormat::Text => self.payload.as_bytes().to_vec(),
-            PayloadFormat::Hex => crate::view::parse_hex(&self.payload)?,
+            PayloadFormat::Text => unescape(&self.payload)?,
+            PayloadFormat::Hex => {
+                crate::view::parse_hex(&self.payload).map_err(|e| e.to_string())?
+            }
         };
         if self.append_crlf {
             bytes.extend_from_slice(b"\r\n");
         }
         Ok(bytes)
+    }
+}
+
+pub fn unescape(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next() {
+            Some('r') => out.push(b'\r'),
+            Some('n') => out.push(b'\n'),
+            Some('t') => out.push(b'\t'),
+            Some('0') => out.push(0),
+            Some('\\') => out.push(b'\\'),
+            Some('"') => out.push(b'"'),
+            Some('\'') => out.push(b'\''),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                let v = (hex.len() == 2)
+                    .then(|| u8::from_str_radix(&hex, 16).ok())
+                    .flatten()
+                    .ok_or_else(|| format!("转义 \\x 后需要两位十六进制：\\x{hex}"))?;
+                out.push(v);
+            }
+            Some(o) => return Err(format!("不支持的转义：\\{o}")),
+            None => return Err("末尾多了一个反斜杠".into()),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::unescape;
+    #[test]
+    fn escapes() {
+        assert_eq!(unescape(r"AT\r\n").unwrap(), b"AT\r\n");
+        assert_eq!(unescape(r"\x41\x0a\\\0中").unwrap(), "A\n\\\0中".as_bytes());
+        assert!(unescape(r"\q").is_err());
+        assert!(unescape(r"\x4").is_err());
+        assert!(unescape("a\\").is_err());
     }
 }
 

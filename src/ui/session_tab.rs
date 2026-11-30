@@ -163,16 +163,19 @@ impl SessionTab {
             ui.set_min_width(ui.available_width());
             egui::ScrollArea::vertical()
                 .id_salt("rx")
+                .auto_shrink([false, false])
+                .min_scrolled_height(height)
                 .max_height(height)
                 .stick_to_bottom(self.autoscroll)
                 .show_rows(ui, row_height, self.rx.rows(self.mode), |ui, rows| {
-                    for index in rows {
-                        let text = self.rx.row(self.mode, index);
-                        ui.add_sized(
-                            [ui.available_width(), row_height],
-                            egui::Label::new(egui::RichText::new(text).monospace()).truncate(),
-                        );
-                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        for index in rows {
+                            let text = self.rx.row(self.mode, index);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(text).monospace()).truncate(),
+                            );
+                        }
+                    });
                 });
         });
         ui.horizontal_wrapped(|ui| {
@@ -180,7 +183,7 @@ impl SessionTab {
             ui.checkbox(&mut self.send.append_crlf, "追加 CRLF");
             let input = ui.add(
                 egui::TextEdit::singleline(&mut self.send.payload)
-                    .hint_text("输入发送内容")
+                    .hint_text("输入发送内容（文本支持 \\r \\n \\t \\xHH 转义）")
                     .desired_width(250.0),
             );
             let can_send = state == Some(SessionState::Open);

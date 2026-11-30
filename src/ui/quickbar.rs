@@ -19,24 +19,37 @@ impl QuickBar {
     }
     pub fn show(&mut self, ui: &mut egui::Ui, buttons: &mut Vec<QuickButton>) -> Option<Action> {
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("快捷发送：");
-            for (index, button) in buttons.iter().enumerate() {
-                let response = ui.button(&button.label);
-                if response.clicked() {
-                    action = Some(Action::Send(button.clone()));
-                }
-                response.context_menu(|ui| {
-                    if ui.button("编辑").clicked() {
-                        self.editor = Some((Some(index), button.clone()));
-                        ui.close_menu();
+        ui.heading("快捷发送");
+        ui.label("左键发送，右键编辑");
+        if ui
+            .add_sized([ui.available_width(), 24.0], egui::Button::new("＋ 新增"))
+            .clicked()
+        {
+            self.editor = Some((None, QuickButton::default()));
+        }
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("quickbar")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (index, button) in buttons.iter().enumerate() {
+                    let response = ui
+                        .add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::new(&button.label),
+                        )
+                        .on_hover_text(&button.payload);
+                    if response.clicked() {
+                        action = Some(Action::Send(button.clone()));
                     }
-                });
-            }
-            if ui.button("新增快捷按钮…").clicked() {
-                self.editor = Some((None, QuickButton::default()));
-            }
-        });
+                    response.context_menu(|ui| {
+                        if ui.button("编辑").clicked() {
+                            self.editor = Some((Some(index), button.clone()));
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
         if let Some((index, draft)) = &mut self.editor {
             let mut open = true;
             let mut finish = false;
@@ -46,7 +59,13 @@ impl QuickBar {
                     ui.label("按钮名称");
                     ui.text_edit_singleline(&mut draft.label);
                     super::choices(ui, "负载格式", &mut draft.format, PayloadFormat::ALL);
-                    ui.text_edit_multiline(&mut draft.payload);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.payload)
+                            .hint_text(r"发送内容；文本格式支持 \r \n \t \0 \\ \xHH"),
+                    );
+                    if let Err(e) = draft.bytes() {
+                        ui.colored_label(egui::Color32::RED, e);
+                    }
                     ui.checkbox(&mut draft.append_crlf, "追加 CRLF");
                     let mut target = draft.target.clone().unwrap_or_default();
                     if ui
