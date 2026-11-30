@@ -115,7 +115,16 @@ impl SessionTab {
                     }
                 }
                 ui.checkbox(&mut self.log.log_tx, "记录 TX");
-                ui.label(self.log.path.display().to_string());
+                let mut path_text = self.log.path.display().to_string();
+                let path_edit = ui.add(
+                    egui::TextEdit::singleline(&mut path_text)
+                        .hint_text("日志文件路径，目录不存在会自动创建")
+                        .desired_width(320.0),
+                );
+                if path_edit.changed() {
+                    self.log.path = path_text.trim().into();
+                }
+                let editing_path = path_edit.has_focus();
                 let mut enabled = self.cfg.log.is_some();
                 let toggled = ui
                     .add_enabled(
@@ -123,7 +132,8 @@ impl SessionTab {
                         egui::Checkbox::new(&mut enabled, "启用日志"),
                     )
                     .changed();
-                if toggled || (enabled && self.cfg.log.as_ref() != Some(&self.log)) {
+                if toggled || (enabled && !editing_path && self.cfg.log.as_ref() != Some(&self.log))
+                {
                     self.cfg.log = enabled.then(|| self.log.clone());
                     if let Some(id) = self.id {
                         report(mgr.route(id, Command::SetLog(self.cfg.log.clone())), notice);

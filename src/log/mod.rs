@@ -41,6 +41,9 @@ pub struct LogSink {
 }
 impl LogSink {
     pub fn open(cfg: &LogConfig) -> io::Result<Self> {
+        if let Some(parent) = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -153,7 +156,7 @@ mod tests {
     fn lines_idle_transfer_markers_and_append() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = LogConfig {
-            path: tmp.path().join("serial.log"),
+            path: tmp.path().join("missing").join("sub").join("serial.log"),
             log_tx: true,
         };
         let mut log = LogSink::open(&cfg).unwrap();
