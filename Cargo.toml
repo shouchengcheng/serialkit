@@ -1,0 +1,16 @@
+[package]
+name = "serialkit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "轻量跨平台串口助手（SecureCRT 串口功能替代）"
+
+[dependencies]
+serialport = "4"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
