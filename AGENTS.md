@@ -32,6 +32,13 @@ cargo fmt
 
 ## 提交规范
 - 提交前通过 `cargo fmt`、`cargo clippy`、`cargo test`。
+
+## 文档同步规则（强制）
+- **任何功能新增或行为变更，必须在同一次提交里同步更新文档**：
+  - `docs/DESIGN.md`：需求表 / 架构 / 目录 / 扩展点中受影响的部分，新需求按 `R<n>` 编号追加；
+  - `README.md`：功能路线图与“使用说明”。
+- **新功能开工前先写 plan**，保存为 `docs/plans/YYYY-MM-DD-<主题>.md`（格式见 `docs/plans/README.md`），实施完成后在 plan 末尾补“实施结果”（改动文件、验证命令与结果、遗留问题）。
+- 文档与代码不一致视为缺陷；评审时代码改了但文档没改，不得合入。
 - Commit message 用 Conventional Commits：`feat: / fix: / docs: / refactor: / chore:`。
 - 不提交 `target/`、本地会话配置与日志文件。
 

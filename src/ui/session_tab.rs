@@ -202,7 +202,11 @@ impl SessionTab {
                 ui.label("搜索");
                 egui::ComboBox::from_id_salt("search_mode")
                     .width(60.0)
-                    .selected_text(if self.search_regex { "正则" } else { "匹配" })
+                    .selected_text(if self.search_regex {
+                        "正则"
+                    } else {
+                        "匹配"
+                    })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.search_regex, false, "匹配");
                         ui.selectable_value(&mut self.search_regex, true, "正则");
@@ -253,7 +257,7 @@ impl SessionTab {
                         for index in rows {
                             let index = filter.as_ref().map_or(index, |h| h[index]);
                             let text = self.receive_row(ui, index);
-                            ui.add(egui::Label::new(text).truncate());
+                            ui.add(egui::Label::new(text).wrap());
                         }
                     });
                 });

@@ -7,6 +7,8 @@ use std::{
 };
 
 pub const DEFAULT_CAPACITY: usize = 2 * 1024 * 1024;
+/// Soft-wrap only pathological lines without `\n`; normal lines stay whole.
+pub const MAX_ROW_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -131,8 +133,8 @@ impl RxBuffer {
         self.line_start = self.line_start.max(self.start);
         for &b in data {
             // Do not split a UTF-8 code point at a soft wrap boundary.
-            if self.end - self.line_start >= 96 && b & 0xc0 != 0x80 && b != b'\n'
-                || self.end - self.line_start >= 100
+            if self.end - self.line_start >= MAX_ROW_BYTES && b & 0xc0 != 0x80 && b != b'\n'
+                || self.end - self.line_start >= MAX_ROW_BYTES + 4
             {
                 self.ends.push_back((self.end, self.tail_ansi));
                 self.line_start = self.end;

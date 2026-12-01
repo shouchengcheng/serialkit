@@ -18,6 +18,10 @@
 - 风险：有的 bootloader 会把这些额外字节当成下一块的开头，导致多次 NAK 甚至 CAN。所以 UI 在传输期间点这个串口的按钮时会提示“命令将在块间插入，可能干扰传输”，日志里记 `TX(传输中)`。
 - 传输期间设备对命令的回复会被协议读走，不会显示；如果要看回复，等传输结束再发。
 
+**R7（新增）接收区搜索栏**：接收区上方一行搜索栏，下拉选择「匹配」（普通子串）或「正则」（`regex` crate，仅启用 `std,unicode-perl,unicode-case` 以控制体积）。只在显示缓冲（有上限的 RxBuffer）内搜索，不影响日志；正则语法错误时在搜索栏提示，不报错弹窗。实现位于 `ui/session_tab.rs`。
+
+> 文档维护：后续每个新功能都在本节按 `R<n>` 追加，并在 `docs/plans/` 保存对应 plan（见 `AGENTS.md`「文档同步规则」）。
+
 ## 2. 实施难度评估
 
 | 模块 | 难度 | 风险点 |
@@ -119,7 +123,7 @@ impl LogSink {
 
 ### 3.5 依赖（控制体积）
 
-`serialport`, `eframe`（glow 后端）, `rfd`（文件对话框）, `chrono`, `serde`+`toml`。不引入异步运行时。
+`serialport`, `eframe`（glow 后端）, `rfd`（文件对话框）, `chrono`, `serde`+`toml`, `regex`（R7 搜索，精简 feature）。不引入异步运行时。
 
 ## 4. 扩展点
 
