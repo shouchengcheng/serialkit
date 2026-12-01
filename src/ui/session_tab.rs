@@ -23,6 +23,8 @@ pub struct SessionTab {
     pub periodic: bool,
     interval_ms: u32,
     send: QuickButton,
+    search: String,
+    search_regex: bool,
 }
 
 impl SessionTab {
@@ -41,6 +43,8 @@ impl SessionTab {
             periodic: false,
             interval_ms: 1000,
             send: QuickButton::default(),
+            search: String::new(),
+            search_regex: false,
         }
     }
 
@@ -193,6 +197,47 @@ impl SessionTab {
                 ui.label("传输中 · 终端暂停");
             }
         });
+        let filter = ui
+            .horizontal(|ui| {
+                ui.label("搜索");
+                egui::ComboBox::from_id_salt("search_mode")
+                    .width(60.0)
+                    .selected_text(if self.search_regex { "正则" } else { "匹配" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.search_regex, false, "匹配");
+                        ui.selectable_value(&mut self.search_regex, true, "正则");
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("输入关键字或正则，只显示匹配行")
+                        .desired_width(260.0),
+                );
+                if !self.search.is_empty() && ui.button("✖").clicked() {
+                    self.search.clear();
+                }
+                if self.search.is_empty() {
+                    return None;
+                }
+                let matcher: Box<dyn Fn(&str) -> bool> = if self.search_regex {
+                    match regex::Regex::new(&self.search) {
+                        Ok(re) => Box::new(move |s| re.is_match(s)),
+                        Err(_) => {
+                            ui.colored_label(egui::Color32::RED, "正则无效");
+                            return None;
+                        }
+                    }
+                } else {
+                    let needle = self.search.clone();
+                    Box::new(move |s| s.contains(needle.as_str()))
+                };
+                let hits: Vec<usize> = (0..self.rx.rows(self.mode))
+                    .filter(|&i| matcher(&self.rx.row(self.mode, i)))
+                    .collect();
+                ui.label(format!("{} 行匹配", hits.len()));
+                Some(hits)
+            })
+            .inner;
+        let total = filter.as_ref().map_or(self.rx.rows(self.mode), Vec::len);
         let height = (ui.available_height() - 62.0).max(60.0);
         let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -203,9 +248,10 @@ impl SessionTab {
                 .min_scrolled_height(height)
                 .max_height(height)
                 .stick_to_bottom(self.autoscroll)
-                .show_rows(ui, row_height, self.rx.rows(self.mode), |ui, rows| {
+                .show_rows(ui, row_height, total, |ui, rows| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         for index in rows {
+                            let index = filter.as_ref().map_or(index, |h| h[index]);
                             let text = self.receive_row(ui, index);
                             ui.add(egui::Label::new(text).truncate());
                         }

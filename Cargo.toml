@@ -12,6 +12,7 @@ rfd = "0.15"
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 
 [dev-dependencies]
 tempfile = "3"
