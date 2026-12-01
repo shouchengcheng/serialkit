@@ -260,11 +260,28 @@ impl SessionTab {
                 .stick_to_bottom(self.autoscroll)
                 .show_rows(ui, row_height, total, |ui, rows| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        for index in rows {
+                        // 可见行合并为一个多行 Label：选区落在同一 galley 内，跨行选择/复制完整。
+                        let mut merged = egui::text::LayoutJob::default();
+                        for (n, index) in rows.enumerate() {
                             let index = filter.as_ref().map_or(index, |h| h[index]);
-                            let text = self.receive_row(ui, index);
-                            ui.add(egui::Label::new(text).wrap().selectable(true));
+                            let job = self.receive_row(ui, index);
+                            if n > 0 {
+                                let fmt = job
+                                    .sections
+                                    .first()
+                                    .map(|s| s.format.clone())
+                                    .unwrap_or_default();
+                                merged.append("\n", 0.0, fmt);
+                            }
+                            for s in &job.sections {
+                                merged.append(
+                                    &job.text[s.byte_range.clone()],
+                                    s.leading_space,
+                                    s.format.clone(),
+                                );
+                            }
                         }
+                        ui.add(egui::Label::new(merged).wrap().selectable(true));
                     });
                 });
         });
