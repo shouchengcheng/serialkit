@@ -15,6 +15,7 @@ pub struct SerialKit {
     active: usize,
     quick_buttons: Vec<QuickButton>,
     quick_bar: QuickBar,
+    show_quickbar: bool,
     manager: SessionManager,
     ports: Vec<String>,
     notice: String,
@@ -88,6 +89,7 @@ impl SerialKit {
             active: 0,
             quick_buttons: cfg.quick_buttons,
             quick_bar: QuickBar::default(),
+            show_quickbar: true,
             manager: SessionManager::new(move || ctx.request_repaint()),
             ports,
             notice,
@@ -204,23 +206,45 @@ impl eframe::App for SerialKit {
             ui.horizontal_wrapped(|ui| {
                 for (i, tab) in self.tabs.iter().enumerate() {
                     let name = &tab.cfg.port.port_name;
-                    let status = match tab.id.and_then(|id| self.manager.state(id)) {
-                        Some(SessionState::Transferring) => " ↑",
-                        Some(SessionState::Open) => " ●",
-                        Some(SessionState::Reconnecting) => " ⟳",
-                        Some(_) => " …",
-                        None => "",
-                    };
-                    let title = if name.is_empty() {
-                        format!("会话 {}{status}", i + 1)
+                    let base = if name.is_empty() {
+                        format!("会话 {}", i + 1)
                     } else {
-                        format!("{name}{status}")
+                        name.clone()
                     };
-                    if ui.selectable_label(self.active == i, title).clicked() {
+                    let mut job = egui::text::LayoutJob::default();
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let text_color = if self.active == i {
+                        ui.visuals().strong_text_color()
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    job.append(
+                        &base,
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), text_color),
+                    );
+                    let badge = match tab.id.and_then(|id| self.manager.state(id)) {
+                        Some(SessionState::Transferring) => {
+                            Some((" ↑", egui::Color32::from_rgb(96, 156, 255)))
+                        }
+                        Some(SessionState::Open) => {
+                            Some((" ●", egui::Color32::from_rgb(35, 185, 110)))
+                        }
+                        Some(SessionState::Reconnecting) => {
+                            Some((" ⟳", egui::Color32::from_rgb(230, 165, 30)))
+                        }
+                        Some(_) => Some((" …", ui.visuals().weak_text_color())),
+                        None => None,
+                    };
+                    if let Some((sym, color)) = badge {
+                        job.append(sym, 0.0, egui::TextFormat::simple(font, color));
+                    }
+                    if ui.selectable_label(self.active == i, job).clicked() {
                         self.active = i;
                     }
                 }
-                if ui.button("新建会话").clicked() {
+                ui.separator();
+                if ui.button("＋ 新建会话").clicked() {
                     self.active = self.tabs.len();
                     self.tabs.push(SessionTab::new(SessionConfig::default()));
                     changed = true;
@@ -236,28 +260,53 @@ impl eframe::App for SerialKit {
                     self.active = self.active.min(self.tabs.len() - 1);
                     changed = true;
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_label = if self.show_quickbar {
+                        "隐藏快捷栏 ▸"
+                    } else {
+                        "◂ 显示快捷栏"
+                    };
+                    if ui
+                        .selectable_label(self.show_quickbar, toggle_label)
+                        .clicked()
+                    {
+                        self.show_quickbar = !self.show_quickbar;
+                    }
+                });
             });
         });
-        egui::SidePanel::right("quickbar")
-            .resizable(true)
-            .default_width(160.0)
-            .min_width(110.0)
-            .show(ctx, |ui| {
-                match self.quick_bar.show(ui, &mut self.quick_buttons) {
-                    Some(Action::Send(button)) => self.quick_send(button),
-                    Some(Action::Confirm(id, data)) => report(
-                        self.manager.route(id, Command::Send(data)),
-                        &mut self.notice,
-                    ),
-                    Some(Action::Changed) => changed = true,
-                    None => {}
-                }
-            });
+        if self.show_quickbar {
+            egui::SidePanel::right("quickbar")
+                .resizable(true)
+                .default_width(180.0)
+                .min_width(130.0)
+                .max_width(360.0)
+                .show(ctx, |ui| {
+                    match self.quick_bar.show(ui, &mut self.quick_buttons) {
+                        Some(Action::Send(button)) => self.quick_send(button),
+                        Some(Action::Confirm(id, data)) => report(
+                            self.manager.route(id, Command::Send(data)),
+                            &mut self.notice,
+                        ),
+                        Some(Action::Changed) => changed = true,
+                        None => {}
+                    }
+                });
+        }
         egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
-            ui.label(if self.notice.is_empty() {
-                "就绪"
-            } else {
-                &self.notice
+            ui.horizontal(|ui| {
+                if self.notice.is_empty() {
+                    ui.label(egui::RichText::new("就绪").weak());
+                } else {
+                    ui.label(&self.notice);
+                    if ui.small_button("✖").on_hover_text("清除提示").clicked() {
+                        self.notice.clear();
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let summary = self.tabs[self.active].status_summary(&self.manager);
+                    ui.label(egui::RichText::new(summary).small().weak());
+                });
             });
         });
         egui::CentralPanel::default().show(ctx, |ui| {

@@ -33,23 +33,37 @@ impl TransferDialog {
         let running = state == Some(SessionState::Transferring);
         egui::Window::new("Xmodem-1K 固件上传")
             .id(egui::Id::new(("xmodem", id)))
+            .collapsible(false)
+            .default_width(420.0)
             .open(&mut self.open)
             .show(ctx, |ui| {
-                ui.label("请先让设备进入 Xmodem 接收模式。点击开始将向当前串口写入固件。");
-                if ui
-                    .add_enabled(!running, egui::Button::new("选择固件…"))
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new().pick_file() {
-                        self.path = Some(path);
-                        self.progress = None;
-                        self.status.clear();
+                ui.label(
+                    egui::RichText::new(
+                        "请先让设备进入 Xmodem 接收模式。点击开始将向当前串口写入固件。",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!running, egui::Button::new("选择固件…"))
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new().pick_file() {
+                            self.path = Some(path);
+                            self.progress = None;
+                            self.status.clear();
+                        }
                     }
-                }
-                if let Some(path) = &self.path {
-                    ui.label(path.display().to_string());
-                }
+                    if let Some(path) = &self.path {
+                        ui.label(path.display().to_string());
+                    } else {
+                        ui.label(egui::RichText::new("未选择文件").weak());
+                    }
+                });
                 if let Some(p) = self.progress {
+                    ui.add_space(6.0);
                     let fraction = if p.total == 0 {
                         0.0
                     } else {
@@ -61,8 +75,11 @@ impl TransferDialog {
                     );
                 }
                 if !self.status.is_empty() {
+                    ui.add_space(4.0);
                     ui.label(&self.status);
                 }
+                ui.add_space(6.0);
+                ui.separator();
                 ui.horizontal(|ui| {
                     if let Some(id) = id {
                         if ui
@@ -95,6 +112,8 @@ impl TransferDialog {
                             );
                             self.status = "正在取消…".into();
                         }
+                    } else {
+                        ui.label(egui::RichText::new("请先打开串口后再上传固件").weak());
                     }
                 });
             });
