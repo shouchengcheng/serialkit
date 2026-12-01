@@ -246,6 +246,12 @@ impl SessionTab {
         let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            // 选中后右键自动复制：在行渲染前注入 Copy 事件，egui 的标签选区会把选中文本写入剪贴板。
+            let rx_rect = ui.available_rect_before_wrap();
+            if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(rx_rect) {
+                ui.ctx().input_mut(|i| i.events.push(egui::Event::Copy));
+                *notice = "已复制选中内容".into();
+            }
             egui::ScrollArea::vertical()
                 .id_salt("rx")
                 .auto_shrink([false, false])
@@ -257,7 +263,7 @@ impl SessionTab {
                         for index in rows {
                             let index = filter.as_ref().map_or(index, |h| h[index]);
                             let text = self.receive_row(ui, index);
-                            ui.add(egui::Label::new(text).wrap());
+                            ui.add(egui::Label::new(text).wrap().selectable(true));
                         }
                     });
                 });
