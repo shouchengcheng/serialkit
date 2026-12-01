@@ -45,6 +45,8 @@ pub struct LogConfig {
     pub path: PathBuf,
     #[serde(default = "default_log_tx")]
     pub log_tx: bool,
+    #[serde(default)]
+    pub max_size_mb: Option<u32>,
 }
 fn default_log_tx() -> bool {
     true
@@ -54,6 +56,7 @@ impl Default for LogConfig {
         Self {
             path: PathBuf::new(),
             log_tx: true,
+            max_size_mb: None,
         }
     }
 }
@@ -128,11 +131,23 @@ mod escape_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionConfig {
     pub port: PortConfig,
     pub log: Option<LogConfig>,
+    pub auto_reconnect: bool,
+    pub script: String,
+}
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            port: PortConfig::default(),
+            log: None,
+            auto_reconnect: true,
+            script: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +194,13 @@ impl AppConfig {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_session_defaults() {
+        let cfg: SessionConfig = toml::from_str("[log]\npath = 'old.log'").unwrap();
+        assert!(cfg.auto_reconnect);
+        assert!(cfg.script.is_empty());
+        assert_eq!(cfg.log.unwrap().max_size_mb, None);
+    }
+    #[test]
     fn config_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sub/settings.toml");
@@ -192,7 +214,10 @@ mod tests {
                 log: Some(LogConfig {
                     path: "device.log".into(),
                     log_tx: false,
+                    max_size_mb: Some(2),
                 }),
+                auto_reconnect: false,
+                script: "hello\ndelay 500".into(),
             }],
             quick_buttons: vec![QuickButton {
                 label: "测试".into(),

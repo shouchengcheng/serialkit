@@ -1,5 +1,6 @@
 mod app;
 mod quickbar;
+mod script;
 mod session_tab;
 mod transfer;
 

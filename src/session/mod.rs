@@ -1,11 +1,13 @@
 mod manager;
+pub mod script;
 mod worker;
 
 pub use manager::SessionManager;
 
 use crate::{config::LogConfig, protocol::Progress};
 use chrono::{DateTime, Local};
-use std::path::PathBuf;
+use script::ScriptStep;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SessionId(u64);
@@ -16,6 +18,9 @@ pub enum Command {
     StartTransfer { path: PathBuf },
     CancelTransfer,
     SetLog(Option<LogConfig>),
+    SetPeriodic(Option<(Vec<u8>, Duration)>),
+    RunScript(Vec<ScriptStep>),
+    StopScript,
     Close,
 }
 
@@ -23,6 +28,17 @@ pub enum Command {
 pub enum SessionEvent {
     Opened {
         id: SessionId,
+    },
+    Reconnecting {
+        id: SessionId,
+        msg: String,
+    },
+    Reconnected {
+        id: SessionId,
+    },
+    ScriptRunning {
+        id: SessionId,
+        running: bool,
     },
     Rx {
         id: SessionId,
@@ -63,6 +79,7 @@ pub enum SessionEvent {
 pub enum SessionState {
     Opening,
     Open,
+    Reconnecting,
     Transferring,
     Closing,
 }

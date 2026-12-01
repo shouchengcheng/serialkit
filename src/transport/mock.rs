@@ -2,7 +2,10 @@ use super::Transport;
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -23,6 +26,8 @@ pub struct MockTransport {
     capture: Capture,
     timeout: Duration,
     echo: bool,
+    disconnected: Arc<AtomicBool>,
+    fail_write: bool,
 }
 impl MockTransport {
     pub fn scripted(initial: &[u8], responses: impl IntoIterator<Item = Vec<u8>>) -> Self {
@@ -41,9 +46,19 @@ impl MockTransport {
     pub fn capture(&self) -> Capture {
         self.capture.clone()
     }
+    pub fn disconnect_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.disconnected)
+    }
+    pub fn with_write_disconnect(mut self) -> Self {
+        self.fail_write = true;
+        self
+    }
 }
 impl Transport for MockTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.disconnected.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let n = buf.len().min(self.rx.len());
         for (slot, byte) in buf[..n].iter_mut().zip(self.rx.drain(..n)) {
             *slot = byte;
@@ -54,6 +69,9 @@ impl Transport for MockTransport {
         Ok(n)
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.fail_write || self.disconnected.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         self.capture.0.lock().unwrap().push(data.to_vec());
         if self.echo {
             self.rx.extend(data);

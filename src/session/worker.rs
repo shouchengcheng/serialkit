@@ -1,8 +1,8 @@
-use super::{Command, SessionEvent, SessionId};
+use super::{script::ScriptStep, Command, SessionEvent, SessionId};
 use crate::{
     config::LogConfig,
     log::{Dir, LogSink},
-    protocol::{xmodem::Xmodem1k, FileTransfer},
+    protocol::{xmodem::Xmodem1k, FileTransfer, XferError},
     transport::Transport,
 };
 use chrono::Local;
@@ -14,11 +14,12 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const TIMEOUT: Duration = Duration::from_millis(10);
 const READ_SIZE: usize = 4096;
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) struct Flags {
     pub cancel: AtomicBool,
@@ -95,9 +96,23 @@ struct Worker {
     events: Emitter,
     log: Option<LogSink>,
     deferred: VecDeque<Command>,
+    periodic: Option<Periodic>,
+    script: Option<Script>,
+}
+
+struct Periodic {
+    data: Vec<u8>,
+    interval: Duration,
+    last: Instant,
+}
+
+struct Script {
+    steps: std::vec::IntoIter<ScriptStep>,
+    wait: Option<(Instant, Duration)>,
 }
 pub(super) fn run(
-    open: impl FnOnce() -> io::Result<Box<dyn Transport>>,
+    mut open: impl FnMut() -> io::Result<Box<dyn Transport>>,
+    auto_reconnect: bool,
     commands: mpsc::Receiver<Command>,
     flags: Arc<Flags>,
     events: Emitter,
@@ -108,24 +123,88 @@ pub(super) fn run(
         events,
         log: None,
         deferred: VecDeque::new(),
+        periodic: None,
+        script: None,
     };
     let id = w.events.id;
-    if !w.flags.close.load(Ordering::Relaxed) {
-        match open().and_then(|mut t| {
+    let mut reconnecting = false;
+    while !w.flags.close.load(Ordering::Relaxed) {
+        let mut transport = match open().and_then(|mut t| {
             t.set_timeout(TIMEOUT)?;
             Ok(t)
         }) {
-            Ok(mut transport) => {
-                w.events.emit(SessionEvent::Opened { id });
-                if let Err(e) = w.run(transport.as_mut()) {
-                    w.events.error(e.to_string());
+            Ok(transport) => transport,
+            Err(_) if reconnecting => {
+                if !w.wait_to_reopen() {
+                    break;
                 }
+                continue;
             }
-            Err(e) => w.events.error(format!("无法打开串口：{e}")),
+            Err(e) => {
+                w.events.error(format!("无法打开串口：{e}"));
+                break;
+            }
+        };
+        if w.flags.close.load(Ordering::Relaxed) {
+            break;
+        }
+        if reconnecting {
+            w.with_log(|log| log.event("已重连", Local::now()));
+            w.restart_periodic_timer();
+            w.events.emit(SessionEvent::Reconnected { id });
+        } else {
+            w.events.emit(SessionEvent::Opened { id });
+        }
+        let result = w.run(transport.as_mut());
+        drop(transport);
+        let Err(e) = result else { break };
+        if w.flags.close.load(Ordering::Relaxed) {
+            break;
+        }
+        if !is_disconnect(&e) {
+            w.events.error(e.to_string());
+            break;
+        }
+        w.with_log(|log| log.event("串口断开", Local::now()));
+        w.stop_script();
+        if !auto_reconnect {
+            w.events.error(format!("串口断开：{e}"));
+            break;
+        }
+        reconnecting = true;
+        w.events.emit(SessionEvent::Reconnecting {
+            id,
+            msg: format!("串口断开，正在重连：{e}"),
+        });
+        if !w.wait_to_reopen() {
+            break;
         }
     }
     w.with_log(|log| log.finish(Local::now()));
     w.events.emit(SessionEvent::Closed { id });
+}
+
+fn is_disconnect(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        BrokenPipe
+            | ConnectionAborted
+            | ConnectionReset
+            | NotConnected
+            | UnexpectedEof
+            | NotFound
+            | NotADirectory
+    ) || if cfg!(windows) {
+        // Invalid handle, device/driver failure, aborted I/O, vanished USB device.
+        matches!(
+            e.raw_os_error(),
+            Some(6 | 21 | 31 | 55 | 995 | 1117 | 1167 | 1617)
+        )
+    } else {
+        // EIO, ENXIO, ENODEV: unplugged tty/USB serial device.
+        matches!(e.raw_os_error(), Some(5 | 6 | 19))
+    }
 }
 
 fn with_log(
@@ -161,6 +240,105 @@ impl Worker {
             enabled: self.log.is_some(),
         });
     }
+    fn wait_to_reopen(&mut self) -> bool {
+        let started = Instant::now();
+        loop {
+            if self.flags.close.load(Ordering::Relaxed) {
+                return false;
+            }
+            let Some(remaining) = RECONNECT_INTERVAL.checked_sub(started.elapsed()) else {
+                return true;
+            };
+            let command = self
+                .deferred
+                .pop_front()
+                .map_or_else(|| self.commands.recv_timeout(remaining), Ok);
+            match command {
+                Err(mpsc::RecvTimeoutError::Timeout) => return true,
+                Ok(Command::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Ok(Command::SetLog(cfg)) => self.set_log(cfg),
+                Ok(Command::SetPeriodic(cfg)) => self.set_periodic(cfg),
+                Ok(Command::StartTransfer { .. }) => {
+                    self.events.emit(SessionEvent::TransferFailed {
+                        id: self.events.id,
+                        msg: "串口断开，无法开始传输".into(),
+                    });
+                }
+                Ok(Command::Send(_) | Command::RunScript(_)) => {
+                    self.events.error("串口正在重连，未发送命令");
+                }
+                Ok(Command::StopScript | Command::CancelTransfer) => {}
+            }
+        }
+    }
+
+    fn set_periodic(&mut self, cfg: Option<(Vec<u8>, Duration)>) {
+        self.periodic = cfg
+            .filter(|(data, _)| !data.is_empty())
+            .map(|(data, interval)| Periodic {
+                data,
+                interval: interval.max(Duration::from_millis(10)),
+                last: Instant::now(),
+            });
+    }
+
+    fn restart_periodic_timer(&mut self) {
+        if let Some(periodic) = &mut self.periodic {
+            periodic.last = Instant::now();
+        }
+    }
+
+    fn script_running(&self, running: bool) {
+        self.events.emit(SessionEvent::ScriptRunning {
+            id: self.events.id,
+            running,
+        });
+    }
+
+    fn stop_script(&mut self) {
+        if self.script.take().is_some() {
+            self.script_running(false);
+        }
+    }
+
+    fn send(&mut self, t: &mut dyn Transport, data: Vec<u8>) -> io::Result<()> {
+        match t.write_all(&data) {
+            Ok(()) => transmit(&mut self.log, &self.events, data, false),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                self.events.error(format!("串口发送超时：{e}"));
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn scheduled(&mut self, t: &mut dyn Transport) -> io::Result<()> {
+        if let Some(periodic) = self
+            .periodic
+            .as_mut()
+            .filter(|p| p.last.elapsed() >= p.interval)
+        {
+            periodic.last = Instant::now();
+            let data = periodic.data.clone();
+            self.send(t, data)?;
+        }
+        // Bound even a large script to one step per receive loop.
+        if let Some(script) = &mut self.script {
+            if script
+                .wait
+                .is_some_and(|(started, delay)| started.elapsed() < delay)
+            {
+                return Ok(());
+            }
+            script.wait = None;
+            match script.steps.next() {
+                Some(ScriptStep::Send(data)) => self.send(t, data)?,
+                Some(ScriptStep::Delay(delay)) => script.wait = Some((Instant::now(), delay)),
+                None => self.stop_script(),
+            }
+        }
+        Ok(())
+    }
     fn run(&mut self, t: &mut dyn Transport) -> io::Result<()> {
         let mut buf = [0; READ_SIZE];
         while !self.flags.close.load(Ordering::Relaxed) {
@@ -180,17 +358,39 @@ impl Worker {
                 };
                 match cmd {
                     Command::Close => return Ok(()),
-                    Command::Send(data) => {
-                        t.write_all(&data)?;
-                        transmit(&mut self.log, &self.events, data, false);
-                    }
+                    Command::Send(data) => self.send(t, data)?,
                     Command::SetLog(cfg) => self.set_log(cfg),
-                    Command::StartTransfer { path } => self.transfer(t, &path),
+                    Command::SetPeriodic(cfg) => self.set_periodic(cfg),
+                    Command::RunScript(steps) => {
+                        if steps.is_empty() {
+                            self.stop_script();
+                        } else {
+                            self.script = Some(Script {
+                                steps: steps.into_iter(),
+                                wait: None,
+                            });
+                            self.script_running(true);
+                        }
+                    }
+                    Command::StopScript => self.stop_script(),
+                    Command::StartTransfer { path } => {
+                        let started = Instant::now();
+                        self.transfer(t, &path)?;
+                        self.restart_periodic_timer();
+                        if let Some((clock, _)) = self.script.as_mut().and_then(|s| s.wait.as_mut())
+                        {
+                            *clock += started.elapsed();
+                        }
+                    }
                     Command::CancelTransfer => self.flags.cancel.store(true, Ordering::Relaxed),
                 }
             }
             if self.flags.close.load(Ordering::Relaxed) {
                 break;
+            }
+            // Do not send scheduled data ahead of queued controls (e.g. StopScript).
+            if self.deferred.is_empty() {
+                self.scheduled(t)?;
             }
             let n = t.read(&mut buf)?;
             let now = Local::now();
@@ -203,8 +403,9 @@ impl Worker {
         }
         Ok(())
     }
-    fn transfer(&mut self, t: &mut dyn Transport, path: &Path) {
+    fn transfer(&mut self, t: &mut dyn Transport, path: &Path) -> io::Result<()> {
         let id = self.events.id;
+        let mut disconnect = None;
         self.with_log(|log| log.event(&format!("开始传输：{}", path.display()), Local::now()));
         let result = fs::read(path)
             .map_err(|e| format!("无法读取固件：{e}"))
@@ -246,7 +447,14 @@ impl Worker {
                             None
                         },
                     )
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| match e {
+                        XferError::Io(err) if is_disconnect(&err) => {
+                            let msg = format!("串口断开，Xmodem 传输已中止：{err}");
+                            disconnect = Some(err);
+                            msg
+                        }
+                        other => other.to_string(),
+                    })
             });
         self.with_log(|log| {
             let msg = match &result {
@@ -259,6 +467,7 @@ impl Worker {
             Ok(()) => SessionEvent::TransferDone { id },
             Err(msg) => SessionEvent::TransferFailed { id, msg },
         });
+        disconnect.map_or(Ok(()), Err)
     }
 }
 

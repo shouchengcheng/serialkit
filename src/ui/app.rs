@@ -111,9 +111,9 @@ impl SerialKit {
         // The worker wakes egui after sending; no animation or idle polling.
         while let Some(event) = self.manager.try_event() {
             match event {
-                SessionEvent::Rx { id, data, .. } => {
+                SessionEvent::Rx { id, data, ts } => {
                     if let Some(tab) = self.tab(id) {
-                        tab.rx.push(&data);
+                        tab.rx.push_at(&data, ts);
                     }
                 }
                 SessionEvent::Transfer { id, progress } => {
@@ -142,6 +142,15 @@ impl SerialKit {
                     if let Some(tab) = self.tab(id) {
                         tab.id = None;
                         tab.logging = false;
+                        tab.periodic = false;
+                        tab.script.running = false;
+                    }
+                }
+                SessionEvent::Reconnecting { msg, .. } => self.notice = msg,
+                SessionEvent::Reconnected { .. } => self.notice = "已重连".into(),
+                SessionEvent::ScriptRunning { id, running } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.script.running = running;
                     }
                 }
                 SessionEvent::Error { msg, .. } => self.notice = msg,
@@ -198,6 +207,7 @@ impl eframe::App for SerialKit {
                     let status = match tab.id.and_then(|id| self.manager.state(id)) {
                         Some(SessionState::Transferring) => " ↑",
                         Some(SessionState::Open) => " ●",
+                        Some(SessionState::Reconnecting) => " ⟳",
                         Some(_) => " …",
                         None => "",
                     };

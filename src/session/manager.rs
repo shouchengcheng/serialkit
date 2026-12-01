@@ -49,7 +49,10 @@ impl SessionManager {
         }
     }
     pub fn open(&mut self, cfg: PortConfig) -> io::Result<SessionId> {
-        self.spawn(cfg.port_name.clone(), move || {
+        self.open_serial(cfg, true)
+    }
+    pub fn open_serial(&mut self, cfg: PortConfig, auto_reconnect: bool) -> io::Result<SessionId> {
+        self.open_with_factory(cfg.port_name.clone(), auto_reconnect, move || {
             Ok(Box::new(SerialTransport::open(&cfg, worker::TIMEOUT)?))
         })
     }
@@ -58,12 +61,19 @@ impl SessionManager {
         port: String,
         transport: impl Transport + 'static,
     ) -> io::Result<SessionId> {
-        self.spawn(port, move || Ok(Box::new(transport)))
+        let mut transport = Some(transport);
+        self.open_with_factory(port, false, move || {
+            transport
+                .take()
+                .map(|t| Box::new(t) as Box<dyn Transport>)
+                .ok_or_else(|| io::ErrorKind::NotConnected.into())
+        })
     }
-    fn spawn(
+    pub fn open_with_factory(
         &mut self,
         port: String,
-        open: impl FnOnce() -> io::Result<Box<dyn Transport>> + Send + 'static,
+        auto_reconnect: bool,
+        open: impl FnMut() -> io::Result<Box<dyn Transport>> + Send + 'static,
     ) -> io::Result<SessionId> {
         if port.trim().is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "请选择串口"));
@@ -96,7 +106,7 @@ impl SessionManager {
         let worker_flags = flags.clone();
         let thread = thread::Builder::new()
             .name(format!("serialkit-{}", id.0))
-            .spawn(move || worker::run(open, commands, worker_flags, events))?;
+            .spawn(move || worker::run(open, auto_reconnect, commands, worker_flags, events))?;
         self.sessions.insert(
             id,
             Handle {
@@ -142,6 +152,11 @@ impl SessionManager {
                 handle.flags.cancel.store(false, Ordering::Relaxed);
                 Some(SessionState::Transferring)
             }
+            Command::Send(_) | Command::RunScript(_)
+                if handle.state == SessionState::Reconnecting =>
+            {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "串口正在重连"));
+            }
             _ => None,
         };
         let sent = handle.sender.send(command);
@@ -176,6 +191,19 @@ impl SessionManager {
                     h.state = SessionState::Open;
                 }
             }
+            SessionEvent::Reconnecting { id, .. } | SessionEvent::Reconnected { id } => {
+                if let Some(h) = self
+                    .sessions
+                    .get_mut(&id)
+                    .filter(|h| h.state != SessionState::Closing)
+                {
+                    h.state = if matches!(event, SessionEvent::Reconnected { .. }) {
+                        SessionState::Open
+                    } else {
+                        SessionState::Reconnecting
+                    };
+                }
+            }
             SessionEvent::TransferDone { id } | SessionEvent::TransferFailed { id, .. } => {
                 if let Some(h) = self
                     .sessions
@@ -200,6 +228,7 @@ impl Drop for SessionManager {
         for h in self.sessions.values() {
             h.flags.close.store(true, Ordering::Relaxed);
             h.flags.cancel.store(true, Ordering::Relaxed);
+            let _ = h.sender.send(Command::Close);
         }
         for (_, h) in self.sessions.drain() {
             let _ = h.thread.join();
@@ -211,7 +240,164 @@ impl Drop for SessionManager {
 mod tests {
     use super::*;
     use crate::transport::mock::MockTransport;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    fn until(mgr: &mut SessionManager, predicate: impl Fn(&SessionEvent) -> bool) -> SessionEvent {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let event = mgr
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            mgr.observe(&event);
+            if predicate(&event) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn read_disconnect_retries_and_keeps_log() {
+        let mut mgr = SessionManager::default();
+        let t = MockTransport::loopback();
+        let disconnect = t.disconnect_flag();
+        let mut t = Some(t);
+        let mut attempts = 0;
+        let id = mgr
+            .open_with_factory("retry".into(), true, move || {
+                attempts += 1;
+                match attempts {
+                    1 => Ok(Box::new(t.take().unwrap())),
+                    2 => Err(io::ErrorKind::NotFound.into()),
+                    _ => Ok(Box::new(MockTransport::loopback())),
+                }
+            })
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serial.log");
+        mgr.route(
+            id,
+            Command::SetLog(Some(crate::config::LogConfig {
+                path: path.clone(),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+        until(&mut mgr, |e| {
+            matches!(e, SessionEvent::LogChanged { enabled: true, .. })
+        });
+        disconnect.store(true, Ordering::Relaxed);
+        until(&mut mgr, |e| matches!(e, SessionEvent::Reconnecting { .. }));
+        assert_eq!(mgr.state(id), Some(SessionState::Reconnecting));
+        until(&mut mgr, |e| matches!(e, SessionEvent::Reconnected { .. }));
+        assert_eq!(mgr.state(id), Some(SessionState::Open));
+        mgr.route(id, Command::Send(b"after\n".to_vec())).unwrap();
+        until(
+            &mut mgr,
+            |e| matches!(e, SessionEvent::Rx { data, .. } if data == b"after\n"),
+        );
+        mgr.close(id).unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Closed { .. }));
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(
+            log.contains("EVENT: 串口断开")
+                && log.contains("EVENT: 已重连")
+                && log.contains("RX: after")
+        );
+    }
+
+    #[test]
+    fn transfer_disconnect_fails_transfer_and_close_aborts_retry() {
+        let mut mgr = SessionManager::default();
+        let t = MockTransport::default();
+        let disconnect = t.disconnect_flag();
+        let mut t = Some(t);
+        let id = mgr
+            .open_with_factory("xmodem".into(), true, move || {
+                t.take()
+                    .map(|t| Box::new(t) as Box<dyn Transport>)
+                    .ok_or_else(|| io::ErrorKind::NotFound.into())
+            })
+            .unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Opened { .. }));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"firmware").unwrap();
+        mgr.route(
+            id,
+            Command::StartTransfer {
+                path: file.path().into(),
+            },
+        )
+        .unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Transfer { .. }));
+        disconnect.store(true, Ordering::Relaxed);
+        until(
+            &mut mgr,
+            |e| matches!(e, SessionEvent::TransferFailed { msg, .. } if msg.contains("串口断开")),
+        );
+        until(&mut mgr, |e| matches!(e, SessionEvent::Reconnecting { .. }));
+        let started = Instant::now();
+        mgr.close(id).unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Closed { .. }));
+        assert!(started.elapsed() < Duration::from_millis(900));
+    }
+
+    #[test]
+    fn write_disconnect_closes_when_reconnect_disabled() {
+        let mut mgr = SessionManager::default();
+        let mut t = Some(MockTransport::loopback().with_write_disconnect());
+        let id = mgr
+            .open_with_factory("no-retry".into(), false, move || {
+                Ok(Box::new(t.take().expect("reconnect disabled")))
+            })
+            .unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Opened { .. }));
+        mgr.route(id, Command::Send(b"probe".to_vec())).unwrap();
+        let error = mgr.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(error, SessionEvent::Error { msg, .. } if msg.contains("串口断开")));
+        let closed = mgr.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(closed, SessionEvent::Closed { .. }));
+    }
+
+    #[test]
+    fn scheduled_send_delays_and_cancels() {
+        use super::super::script::parse;
+        let mut mgr = SessionManager::default();
+        let t = MockTransport::default();
+        let capture = t.capture();
+        let id = mgr.open_with_transport("schedule".into(), t).unwrap();
+        let tx = |e: &SessionEvent| matches!(e, SessionEvent::Tx { .. });
+        let delay = Duration::from_millis(60);
+        let started = Instant::now();
+        mgr.route(id, Command::SetPeriodic(Some((b"tick".to_vec(), delay))))
+            .unwrap();
+        until(&mut mgr, tx);
+        assert!(started.elapsed() >= delay);
+        mgr.route(id, Command::SetPeriodic(None)).unwrap();
+        mgr.route(
+            id,
+            Command::RunScript(parse("first\ndelay 60\nsecond\ndelay 500\nnever").unwrap()),
+        )
+        .unwrap();
+        let is_tx = |want: &'static [u8]| move |e: &SessionEvent| matches!(e, SessionEvent::Tx { data, .. } if data == want);
+        let first = until(&mut mgr, is_tx(b"first"));
+        let second = until(&mut mgr, is_tx(b"second"));
+        let (SessionEvent::Tx { ts: first, .. }, SessionEvent::Tx { ts: second, .. }) =
+            (first, second)
+        else {
+            unreachable!()
+        };
+        assert!((second - first).num_milliseconds() >= 59);
+        mgr.route(id, Command::StopScript).unwrap();
+        until(&mut mgr, |e| {
+            matches!(e, SessionEvent::ScriptRunning { running: false, .. })
+        });
+        assert!(mgr.rx.recv_timeout(Duration::from_millis(550)).is_err());
+        assert_eq!(
+            &capture.writes()[capture.writes().len() - 2..],
+            [b"first".to_vec(), b"second".to_vec()]
+        );
+    }
     #[test]
     fn loopback_session_routes_and_closes() {
         let mut mgr = SessionManager::default();

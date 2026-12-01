@@ -36,6 +36,7 @@ impl SerialTransport {
 impl Transport for SerialTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf) {
+            Ok(0) if !buf.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
             Err(e)
                 if matches!(
                     e.kind(),

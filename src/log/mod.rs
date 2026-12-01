@@ -1,8 +1,9 @@
-use crate::config::LogConfig;
+use crate::{config::LogConfig, view::ansi};
 use chrono::{DateTime, Local};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -30,10 +31,73 @@ struct Line {
     bytes: Vec<u8>,
     last: Option<Instant>,
     streaming: bool,
+    ansi: ansi::Parser,
+}
+
+struct Writer {
+    file: Option<BufWriter<File>>,
+    size: u64,
+    max_size: Option<u64>,
+    path: PathBuf,
+}
+
+impl Writer {
+    fn rotate_if_needed(&mut self) -> io::Result<()> {
+        if self.max_size.is_none_or(|max| self.size <= max) {
+            return Ok(());
+        }
+        self.flush()?;
+        // Windows requires the current file to be closed before renaming it.
+        drop(self.file.take());
+        for n in (1..=5).rev() {
+            let from = if n == 1 {
+                self.path.clone()
+            } else {
+                archive(&self.path, n - 1)
+            };
+            match fs::rename(from, archive(&self.path, n)) {
+                Ok(()) => {}
+                Err(e) if n > 1 && e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.file = Some(BufWriter::new(append(&self.path)?));
+        self.size = 0;
+        Ok(())
+    }
+}
+
+impl Write for Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self
+            .file
+            .as_mut()
+            .ok_or(io::ErrorKind::BrokenPipe)?
+            .write(buf)?;
+        self.size += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.as_mut().ok_or(io::ErrorKind::BrokenPipe)?.flush()
+    }
+}
+
+fn append(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+fn archive(path: &Path, n: u8) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(".{n}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
 }
 
 pub struct LogSink {
-    writer: BufWriter<File>,
+    writer: Writer,
     log_tx: bool,
     lines: [Line; 3],
     streaming: Option<Dir>,
@@ -44,12 +108,16 @@ impl LogSink {
         if let Some(parent) = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&cfg.path)?;
+        let file = append(&cfg.path)?;
+        let mut writer = Writer {
+            size: file.metadata()?.len(),
+            file: Some(BufWriter::new(file)),
+            max_size: cfg.max_size_mb.map(|mb| u64::from(mb.max(1)) * 1024 * 1024),
+            path: cfg.path.clone(),
+        };
+        writer.rotate_if_needed()?;
         Ok(Self {
-            writer: BufWriter::new(file),
+            writer,
             log_tx: cfg.log_tx,
             lines: Default::default(),
             streaming: None,
@@ -79,6 +147,7 @@ impl LogSink {
                 self.streaming = None;
                 self.lines[i].streaming = false;
             }
+            self.writer.rotate_if_needed()?;
         }
         Ok(())
     }
@@ -93,6 +162,9 @@ impl LogSink {
         }
         let i = dir.index();
         for &byte in data {
+            let Some((_, byte)) = self.lines[i].ansi.feed(byte) else {
+                continue;
+            };
             if byte == b'\n' {
                 self.end(dir, now, true)?;
             } else {
@@ -104,6 +176,13 @@ impl LogSink {
                     }
                     self.writer.write_all(&self.lines[i].bytes)?;
                     self.lines[i].bytes.clear();
+                    if self
+                        .writer
+                        .max_size
+                        .is_some_and(|max| self.writer.size > max)
+                    {
+                        self.end(dir, now, false)?;
+                    }
                 }
                 self.lines[i].last = Some(clock);
                 self.lines[i].bytes.push(byte);
@@ -143,8 +222,14 @@ impl LogSink {
     }
     pub fn event(&mut self, message: &str, now: DateTime<Local>) -> io::Result<()> {
         self.finish(now)?;
+        for line in &mut self.lines {
+            line.ansi = ansi::Parser::default();
+        }
         self.prefix("EVENT", now)?;
-        writeln!(self.writer, "{}", message.replace(['\r', '\n'], " "))?;
+        let message = message.replace(['\r', '\n'], " ");
+        self.writer.write_all(&ansi::strip(message.as_bytes()))?;
+        self.writer.write_all(b"\n")?;
+        self.writer.rotate_if_needed()?;
         self.writer.flush()
     }
 }
@@ -158,6 +243,7 @@ mod tests {
         let cfg = LogConfig {
             path: tmp.path().join("missing").join("sub").join("serial.log"),
             log_tx: true,
+            max_size_mb: None,
         };
         let mut log = LogSink::open(&cfg).unwrap();
         let now = Local::now();
@@ -190,5 +276,36 @@ mod tests {
                 "RX: last"
             ]
         );
+    }
+
+    #[test]
+    fn strips_split_ansi_and_keeps_five_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("serial.log");
+        let mut log = LogSink::open(&LogConfig {
+            path: path.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        log.writer.max_size = Some(45);
+        let now = Local::now();
+        for n in 0..7 {
+            log.feed(Dir::Rx, b"\x1b[3", now).unwrap();
+            log.feed(
+                Dir::Rx,
+                format!("1mmessage number {n}\x1b[0m\x1b[2K\n").as_bytes(),
+                now,
+            )
+            .unwrap();
+        }
+        log.feed(Dir::Rx, b"new log\n", now).unwrap();
+        log.finish(now).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("RX: new log"));
+        for n in 1..=5 {
+            let text = fs::read_to_string(archive(&path, n)).unwrap();
+            assert!(text.contains(&format!("RX: message number {}\n", 7 - n)));
+            assert!(!text.contains('\x1b'));
+        }
+        assert!(!archive(&path, 6).exists());
     }
 }

@@ -1,3 +1,6 @@
+pub mod ansi;
+
+use chrono::{DateTime, Local};
 use std::{
     collections::VecDeque,
     fmt::{self, Write},
@@ -50,7 +53,12 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>, HexError> {
 pub struct RxBuffer {
     bytes: VecDeque<u8>,
     // Absolute offsets for hard newlines and bounded soft wraps.
-    ends: VecDeque<usize>,
+    ends: VecDeque<(usize, ansi::Parser)>,
+    // Shared by hard/soft text rows and fixed-width HEX rows: each row takes
+    // the arrival time of its first retained byte.
+    stamps: VecDeque<(usize, DateTime<Local>)>,
+    head_ansi: ansi::Parser,
+    tail_ansi: ansi::Parser,
     start: usize,
     end: usize,
     line_start: usize,
@@ -66,6 +74,9 @@ impl RxBuffer {
         Self {
             bytes: VecDeque::new(),
             ends: VecDeque::new(),
+            stamps: VecDeque::new(),
+            head_ansi: ansi::Parser::default(),
+            tail_ansi: ansi::Parser::default(),
             start: 0,
             end: 0,
             line_start: 0,
@@ -75,42 +86,96 @@ impl RxBuffer {
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.ends.clear();
+        self.stamps.clear();
+        self.head_ansi = ansi::Parser::default();
+        self.tail_ansi = ansi::Parser::default();
         self.start = 0;
         self.end = 0;
         self.line_start = 0;
     }
     pub fn push(&mut self, data: &[u8]) {
-        if self.capacity == 0 {
+        self.push_at(data, Local::now());
+    }
+    pub fn push_at(&mut self, data: &[u8], ts: DateTime<Local>) {
+        if self.capacity == 0 || data.is_empty() {
             return;
         }
         let data = if data.len() >= self.capacity {
+            let mut parser = self.tail_ansi;
+            for &b in &data[..data.len() - self.capacity] {
+                parser.feed(b);
+            }
             self.clear();
+            self.head_ansi = parser;
+            self.tail_ansi = parser;
             &data[data.len() - self.capacity..]
         } else {
             data
         };
         let excess = (self.bytes.len() + data.len()).saturating_sub(self.capacity);
-        self.bytes.drain(..excess);
+        for b in self.bytes.drain(..excess) {
+            self.head_ansi.feed(b);
+        }
         self.start += excess;
-        while self.ends.front().is_some_and(|end| *end <= self.start) {
+        while self.ends.front().is_some_and(|(end, _)| *end <= self.start) {
             self.ends.pop_front();
         }
+        while self
+            .stamps
+            .front()
+            .is_some_and(|(end, _)| *end <= self.start)
+        {
+            self.stamps.pop_front();
+        }
+        self.stamps.push_back((self.end + data.len(), ts));
         self.line_start = self.line_start.max(self.start);
         for &b in data {
             // Do not split a UTF-8 code point at a soft wrap boundary.
             if self.end - self.line_start >= 96 && b & 0xc0 != 0x80 && b != b'\n'
                 || self.end - self.line_start >= 100
             {
-                self.ends.push_back(self.end);
+                self.ends.push_back((self.end, self.tail_ansi));
                 self.line_start = self.end;
             }
             self.bytes.push_back(b);
+            self.tail_ansi.feed(b);
             self.end += 1;
             if b == b'\n' {
-                self.ends.push_back(self.end);
+                self.ends.push_back((self.end, self.tail_ansi));
                 self.line_start = self.end;
             }
         }
+    }
+    fn text_start(&self, index: usize) -> (usize, ansi::Parser) {
+        if index == 0 {
+            (self.start, self.head_ansi)
+        } else {
+            self.ends[index - 1]
+        }
+    }
+    pub fn row_timestamp(&self, mode: DisplayMode, index: usize) -> Option<DateTime<Local>> {
+        if index >= self.rows(mode) {
+            return None;
+        }
+        let start = match mode {
+            DisplayMode::Text => self.text_start(index).0,
+            DisplayMode::Hex => self.start + index * 16,
+        };
+        let i = self.stamps.partition_point(|(end, _)| *end <= start);
+        self.stamps.get(i).map(|(_, ts)| *ts)
+    }
+    pub fn text_spans(&self, index: usize) -> Vec<(Option<u8>, String)> {
+        if index >= self.rows(DisplayMode::Text) {
+            return Vec::new();
+        }
+        let (start, parser) = self.text_start(index);
+        let end = self.ends.get(index).map_or(self.end, |(end, _)| *end);
+        ansi::spans(
+            self.bytes
+                .range(start - self.start..end - self.start)
+                .copied(),
+            parser,
+        )
     }
     pub fn rows(&self, mode: DisplayMode) -> usize {
         match mode {
@@ -132,22 +197,11 @@ impl RxBuffer {
                     .collect();
                 format_hex(&bytes)
             }
-            DisplayMode::Text => {
-                let start = if index == 0 {
-                    self.start
-                } else {
-                    self.ends[index - 1]
-                };
-                let end = self.ends.get(index).copied().unwrap_or(self.end);
-                let bytes: Vec<_> = self
-                    .bytes
-                    .range(start - self.start..end - self.start)
-                    .copied()
-                    .collect();
-                String::from_utf8_lossy(&bytes)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned()
-            }
+            DisplayMode::Text => self
+                .text_spans(index)
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect(),
         }
     }
 }
@@ -174,5 +228,19 @@ mod tests {
         assert_eq!(buf.row(DisplayMode::Hex, 0), "0A 63 64 65 66");
         buf.clear();
         assert_eq!(buf.rows(DisplayMode::Text), 0);
+    }
+    #[test]
+    fn timestamps_and_colors_survive_split_reads_and_eviction() {
+        let mut buf = RxBuffer::new(12);
+        let a = Local::now();
+        let b = a + chrono::TimeDelta::seconds(1);
+        buf.push_at(b"\x1b[3", a);
+        buf.push_at(b"1mred\nnext", b);
+        assert_eq!(buf.row_timestamp(DisplayMode::Text, 0), Some(a));
+        assert_eq!(buf.row_timestamp(DisplayMode::Text, 1), Some(b));
+        assert_eq!(buf.text_spans(1), [(Some(1), "next".into())]);
+        buf.push_at(b"!\n", b);
+        assert_eq!(buf.row_timestamp(DisplayMode::Hex, 0), Some(b));
+        assert_eq!(buf.text_spans(0), [(Some(1), "red".into())]);
     }
 }

@@ -7,16 +7,21 @@ use serialkit::{
     session::{Command, SessionId, SessionManager, SessionState},
     view::{DisplayMode, RxBuffer},
 };
+use std::time::Duration;
 
 pub struct SessionTab {
     pub cfg: SessionConfig,
     pub id: Option<SessionId>,
     pub rx: RxBuffer,
     pub transfer: super::transfer::TransferDialog,
+    pub(super) script: super::script::ScriptDialog,
     log: LogConfig,
     pub logging: bool,
     mode: DisplayMode,
     autoscroll: bool,
+    timestamps: bool,
+    pub periodic: bool,
+    interval_ms: u32,
     send: QuickButton,
 }
 
@@ -28,9 +33,13 @@ impl SessionTab {
             id: None,
             rx: RxBuffer::default(),
             transfer: Default::default(),
+            script: Default::default(),
             logging: false,
             mode: DisplayMode::Text,
             autoscroll: true,
+            timestamps: false,
+            periodic: false,
+            interval_ms: 1000,
             send: QuickButton::default(),
         }
     }
@@ -76,11 +85,12 @@ impl SessionTab {
                 super::choices(ui, "停止位", &mut cfg.stop_bits, StopBits::ALL);
                 super::choices(ui, "校验", &mut cfg.parity, Parity::ALL);
                 super::choices(ui, "流控", &mut cfg.flow_control, FlowControl::ALL);
+                ui.checkbox(&mut self.cfg.auto_reconnect, "自动重连");
             });
             match state {
                 None => {
                     if ui.button("打开").clicked() {
-                        match mgr.open(self.cfg.port.clone()) {
+                        match mgr.open_serial(self.cfg.port.clone(), self.cfg.auto_reconnect) {
                             Ok(id) => {
                                 self.id = Some(id);
                                 if self.cfg.log.is_some() {
@@ -98,6 +108,9 @@ impl SessionTab {
                     ui.label("正在关闭…");
                 }
                 _ => {
+                    if state == Some(SessionState::Reconnecting) {
+                        ui.label("⟳ 重连中");
+                    }
                     if ui.button("关闭串口").clicked() {
                         report(mgr.close(self.id.unwrap()), notice);
                     }
@@ -115,6 +128,18 @@ impl SessionTab {
                     }
                 }
                 ui.checkbox(&mut self.log.log_tx, "记录 TX");
+                let mut mb = self.log.max_size_mb.unwrap_or(0);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut mb)
+                            .range(0..=u32::MAX)
+                            .prefix("滚动 MB "),
+                    )
+                    .on_hover_text("0 表示不滚动；最多保留 5 份归档")
+                    .changed()
+                {
+                    self.log.max_size_mb = (mb > 0).then_some(mb);
+                }
                 let mut path_text = self.log.path.display().to_string();
                 let path_edit = ui.add(
                     egui::TextEdit::singleline(&mut path_text)
@@ -163,6 +188,7 @@ impl SessionTab {
                 self.rx.clear();
             }
             ui.checkbox(&mut self.autoscroll, "自动滚动");
+            ui.checkbox(&mut self.timestamps, "显示时间戳");
             if transferring {
                 ui.label("传输中 · 终端暂停");
             }
@@ -180,15 +206,14 @@ impl SessionTab {
                 .show_rows(ui, row_height, self.rx.rows(self.mode), |ui, rows| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         for index in rows {
-                            let text = self.rx.row(self.mode, index);
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(text).monospace()).truncate(),
-                            );
+                            let text = self.receive_row(ui, index);
+                            ui.add(egui::Label::new(text).truncate());
                         }
                     });
                 });
         });
         ui.horizontal_wrapped(|ui| {
+            let previous = self.send.clone();
             super::choices(ui, "发送格式", &mut self.send.format, PayloadFormat::ALL);
             ui.checkbox(&mut self.send.append_crlf, "追加 CRLF");
             let input = ui.add(
@@ -212,9 +237,101 @@ impl SessionTab {
                     input.request_focus();
                 }
             }
+            let toggled = ui
+                .add_enabled(
+                    can_send || self.periodic,
+                    egui::Checkbox::new(&mut self.periodic, "定时发送"),
+                )
+                .changed();
+            let interval_changed = ui
+                .add(
+                    egui::DragValue::new(&mut self.interval_ms)
+                        .range(10..=u32::MAX)
+                        .suffix(" ms"),
+                )
+                .changed();
+            if let Some(id) = self.id.filter(|_| {
+                toggled || (self.periodic && (interval_changed || self.send != previous))
+            }) {
+                let schedule = if self.periodic {
+                    match self.send.bytes() {
+                        Ok(data) if !data.is_empty() => {
+                            Some((data, Duration::from_millis(self.interval_ms.into())))
+                        }
+                        Ok(_) => {
+                            *notice = "定时发送内容不能为空".into();
+                            self.periodic = false;
+                            None
+                        }
+                        Err(e) => {
+                            *notice = e;
+                            self.periodic = false;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                report(mgr.route(id, Command::SetPeriodic(schedule)), notice);
+            }
+            if ui.button("脚本发送…").clicked() {
+                self.script.open = true;
+            }
         });
+        self.script
+            .show(ui, &mut self.cfg.script, self.id, mgr, notice);
         self.transfer.show(ui.ctx(), self.id, state, mgr, notice);
         self.cfg != before
+    }
+
+    fn receive_row(&self, ui: &egui::Ui, index: usize) -> egui::text::LayoutJob {
+        use egui::Color32;
+        const COLORS: [(u8, u8, u8); 16] = [
+            (0, 0, 0),
+            (205, 49, 49),
+            (13, 146, 82),
+            (160, 127, 0),
+            (59, 120, 224),
+            (173, 69, 189),
+            (17, 135, 160),
+            (180, 180, 180),
+            (112, 112, 112),
+            (249, 80, 80),
+            (35, 209, 139),
+            (245, 210, 64),
+            (96, 156, 255),
+            (223, 108, 221),
+            (41, 184, 219),
+            (255, 255, 255),
+        ];
+        let mut job = egui::text::LayoutJob::default();
+        let format = egui::TextFormat::simple(
+            egui::TextStyle::Monospace.resolve(ui.style()),
+            ui.visuals().text_color(),
+        );
+        if self.timestamps {
+            if let Some(ts) = self.rx.row_timestamp(self.mode, index) {
+                job.append(
+                    &format!("[{}] ", ts.format("%H:%M:%S%.3f")),
+                    0.0,
+                    format.clone(),
+                );
+            }
+        }
+        match self.mode {
+            DisplayMode::Hex => job.append(&self.rx.row(self.mode, index), 0.0, format),
+            DisplayMode::Text => {
+                for (color, text) in self.rx.text_spans(index) {
+                    let mut format = format.clone();
+                    if let Some(code) = color {
+                        let (r, g, b) = COLORS[usize::from(code)];
+                        format.color = Color32::from_rgb(r, g, b);
+                    }
+                    job.append(&text, 0.0, format);
+                }
+            }
+        }
+        job
     }
 }
 
