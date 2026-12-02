@@ -188,7 +188,15 @@ impl SerialKit {
             }
         };
         match self.manager.state(id) {
-            Some(SessionState::Transferring) => self.quick_bar.warn(id, data),
+            Some(SessionState::Transferring) => {
+                report(
+                    self.manager.route(id, Command::Send(data)),
+                    &mut self.notice,
+                );
+                if self.notice.is_empty() {
+                    self.notice = format!("已在传输块间插入快捷命令「{}」", button.label);
+                }
+            }
             Some(SessionState::Open) => report(
                 self.manager.route(id, Command::Send(data)),
                 &mut self.notice,
@@ -284,10 +292,6 @@ impl eframe::App for SerialKit {
                 .show(ctx, |ui| {
                     match self.quick_bar.show(ui, &mut self.quick_buttons) {
                         Some(Action::Send(button)) => self.quick_send(button),
-                        Some(Action::Confirm(id, data)) => report(
-                            self.manager.route(id, Command::Send(data)),
-                            &mut self.notice,
-                        ),
                         Some(Action::Changed) => changed = true,
                         None => {}
                     }

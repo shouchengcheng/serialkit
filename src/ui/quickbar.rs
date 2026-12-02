@@ -4,19 +4,14 @@ use serialkit::config::{PayloadFormat, QuickButton};
 #[derive(Default)]
 pub struct QuickBar {
     editor: Option<(Option<usize>, QuickButton)>,
-    warning: Option<(serialkit::session::SessionId, Vec<u8>)>,
 }
 
 pub enum Action {
     Send(QuickButton),
-    Confirm(serialkit::session::SessionId, Vec<u8>),
     Changed,
 }
 
 impl QuickBar {
-    pub fn warn(&mut self, id: serialkit::session::SessionId, data: Vec<u8>) {
-        self.warning = Some((id, data));
-    }
     pub fn show(&mut self, ui: &mut egui::Ui, buttons: &mut Vec<QuickButton>) -> Option<Action> {
         let mut action = None;
         ui.horizontal(|ui| {
@@ -145,30 +140,6 @@ impl QuickBar {
                 });
             if finish || !open {
                 self.editor = None;
-            }
-        }
-        if self.warning.is_some() {
-            let mut decision = None;
-            egui::Window::new("传输中发送确认")
-                .collapsible(false)
-                .default_width(340.0)
-                .show(ui.ctx(), |ui| {
-                    ui.label("命令将在块间插入，可能干扰传输。设备回复不会显示在终端。");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("仍然发送").clicked() {
-                            decision = Some(true);
-                        }
-                        if ui.button("取消").clicked() {
-                            decision = Some(false);
-                        }
-                    });
-                });
-            if let Some(confirm) = decision {
-                let (id, data) = self.warning.take().unwrap();
-                if confirm {
-                    action = Some(Action::Confirm(id, data));
-                }
             }
         }
         action
