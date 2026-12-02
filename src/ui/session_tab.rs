@@ -26,6 +26,8 @@ pub struct SessionTab {
     search: String,
     search_regex: bool,
     show_settings: bool,
+    /// 选择期间冻结显示：(冻结时的总行数, 可见行范围, 已合并文本)
+    frozen: Option<(usize, std::ops::Range<usize>, egui::text::LayoutJob)>,
 }
 
 impl SessionTab {
@@ -47,6 +49,7 @@ impl SessionTab {
             search: String::new(),
             search_regex: false,
             show_settings: true,
+            frozen: None,
         }
     }
 
@@ -297,6 +300,7 @@ impl SessionTab {
                     ui.selectable_value(&mut self.mode, DisplayMode::Hex, "HEX");
                     if ui.button("清屏").clicked() {
                         self.rx.clear();
+                        self.frozen = None;
                     }
                     ui.checkbox(&mut self.autoscroll, "自动滚动");
                     ui.checkbox(&mut self.timestamps, "时间戳");
@@ -457,13 +461,22 @@ impl SessionTab {
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         // 选中后右键自动复制：在行渲染前注入 Copy 事件，egui 的标签选区会把选中文本写入剪贴板。
+                        // 左键按下开始选择时冻结显示，避免新数据滚动导致选区错位；右键复制后解冻。
                         let rx_rect = ui.available_rect_before_wrap();
-                        if ui.input(|i| i.pointer.secondary_clicked())
-                            && ui.rect_contains_pointer(rx_rect)
-                        {
+                        let hovered = ui.rect_contains_pointer(rx_rect);
+                        if hovered && ui.input(|i| i.pointer.primary_pressed()) {
+                            self.frozen = Some((total, 0..0, Default::default()));
+                        }
+                        let mut unfreeze = false;
+                        if hovered && ui.input(|i| i.pointer.secondary_clicked()) {
                             ui.ctx().input_mut(|i| i.events.push(egui::Event::Copy));
                             *notice = "已复制选中内容".into();
+                            unfreeze = true;
                         }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            unfreeze = true;
+                        }
+                        let total = self.frozen.as_ref().map_or(total, |f| f.0);
                         if total == 0 {
                             ui.label(
                                 egui::RichText::new(if filter.is_some() {
@@ -478,14 +491,24 @@ impl SessionTab {
                             egui::ScrollArea::vertical()
                                 .id_salt("rx")
                                 .auto_shrink([false, false])
-                                .stick_to_bottom(self.autoscroll)
+                                .stick_to_bottom(self.autoscroll && self.frozen.is_none())
                                 .show_rows(ui, row_height, total, |ui, rows| {
                                     ui.with_layout(
                                         egui::Layout::top_down(egui::Align::LEFT),
                                         |ui| {
                                             // 可见行合并为一个多行 Label：选区落在同一 galley 内，跨行选择/复制完整。
+                                            if let Some((_, r, job)) = &self.frozen {
+                                                if *r == rows && !job.text.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(job.clone())
+                                                            .wrap()
+                                                            .selectable(true),
+                                                    );
+                                                    return;
+                                                }
+                                            }
                                             let mut merged = egui::text::LayoutJob::default();
-                                            for (n, index) in rows.enumerate() {
+                                            for (n, index) in rows.clone().enumerate() {
                                                 let index =
                                                     filter.as_ref().map_or(index, |h| h[index]);
                                                 let job = self.receive_row(ui, index);
@@ -505,12 +528,26 @@ impl SessionTab {
                                                     );
                                                 }
                                             }
+                                            if let Some(f) = &mut self.frozen {
+                                                f.1 = rows;
+                                                f.2 = merged.clone();
+                                            }
                                             ui.add(
                                                 egui::Label::new(merged).wrap().selectable(true),
                                             );
                                         },
                                     );
                                 });
+                        }
+                        if unfreeze {
+                            self.frozen = None;
+                            ui.ctx().request_repaint();
+                        } else if self.frozen.is_some() {
+                            ui.label(
+                                egui::RichText::new("选择中，显示已暂停（右键复制或 Esc 恢复）")
+                                    .small()
+                                    .weak(),
+                            );
                         }
                     });
             });
