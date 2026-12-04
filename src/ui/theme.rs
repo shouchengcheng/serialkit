@@ -2,8 +2,8 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, Stro
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
-    #[default]
     Dark,
+    #[default]
     Light,
 }
 
