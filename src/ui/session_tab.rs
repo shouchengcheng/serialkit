@@ -476,6 +476,9 @@ impl SessionTab {
             .show_inside(ui, |ui| {
                 theme::terminal_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
+                    // 合并为单个 TextEdit 后行间无 item_spacing，必须将纵向间距归零，
+                    // 否则 show_rows 会按 (row_height + item_spacing.y) 估算可见行数，导致底部恒留空白。
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     // 左键按下开始选择时冻结显示，避免新数据滚动导致选区错位；
                     // 使用只读 TextEdit 精确追踪选区文本，避免 egui 在右键按下时将选区折叠为空导致复制整屏。
                     let rx_rect = ui.available_rect_before_wrap();
