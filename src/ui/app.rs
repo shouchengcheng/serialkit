@@ -128,6 +128,11 @@ impl SerialKit {
                         tab.transfer.progress(progress);
                     }
                 }
+                SessionEvent::TransferStep { id, msg, ts } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.transfer.step(msg, ts);
+                    }
+                }
                 SessionEvent::TransferDone { id } => {
                     if let Some(tab) = self.tab(id) {
                         tab.transfer.finish("传输完成".into());

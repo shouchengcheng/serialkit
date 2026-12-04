@@ -54,5 +54,7 @@ pub trait FileTransfer {
         progress: &mut dyn FnMut(Progress),
         // 每次收到 ACK 后、发下一块前调用，取出待插入的用户命令（R6）
         inject: &mut dyn FnMut() -> Option<Vec<u8>>,
+        // 汇报传输各阶段详细步骤，便于定位卡住位置
+        step: &mut dyn FnMut(String),
     ) -> Result<(), XferError>;
 }

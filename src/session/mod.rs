@@ -61,6 +61,11 @@ pub enum SessionEvent {
         id: SessionId,
         progress: Progress,
     },
+    TransferStep {
+        id: SessionId,
+        msg: String,
+        ts: DateTime<Local>,
+    },
     TransferDone {
         id: SessionId,
     },

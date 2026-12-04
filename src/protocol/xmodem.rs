@@ -79,21 +79,70 @@ fn drain_injections(
     }
 }
 
+fn format_bytes_preview(bytes: &[u8]) -> String {
+    let shown = &bytes[..bytes.len().min(24)];
+    let hex = shown
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ascii: String = shown
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                char::from(b)
+            } else {
+                '.'
+            }
+        })
+        .collect();
+    if bytes.len() > shown.len() {
+        format!("{hex} … ({} 字节, \"{ascii}\")", bytes.len())
+    } else {
+        format!("{hex} (\"{ascii}\")")
+    }
+}
+
 /// 持续等待设备发送 `'C'`（Xmodem-CRC 握手信号），期间允许用户取消。
-fn wait_for_handshake_c(t: &mut dyn Transport, cancel: &AtomicBool) -> Result<(), XferError> {
+fn wait_for_handshake_c(
+    t: &mut dyn Transport,
+    cancel: &AtomicBool,
+    step: &mut dyn FnMut(String),
+) -> Result<(), XferError> {
     let mut previous_can = false;
+    let mut ignored = Vec::new();
+    let mut last_report = Instant::now();
     loop {
         check_cancel(t, cancel)?;
         let mut byte = [0];
         if t.read(&mut byte)? == 0 {
+            if !ignored.is_empty() && last_report.elapsed() >= Duration::from_secs(1) {
+                step(format!(
+                    "等待 'C' 期间收到其他字节：{}",
+                    format_bytes_preview(&ignored)
+                ));
+                ignored.clear();
+                last_report = Instant::now();
+            }
             continue;
         }
         if byte[0] == CAN && previous_can {
+            step("握手阶段收到对端 CAN CAN (0x18 0x18)，传输取消".into());
             return Err(XferError::RemoteCancelled);
         }
         previous_can = byte[0] == CAN;
         if byte[0] == b'C' {
+            if !ignored.is_empty() {
+                step(format!(
+                    "握手前忽略其他字节：{}",
+                    format_bytes_preview(&ignored)
+                ));
+            }
+            step("收到设备握手 'C' (0x43)，开始按包发送".into());
             return Ok(());
+        }
+        if ignored.len() < 64 {
+            ignored.push(byte[0]);
         }
     }
 }
@@ -103,9 +152,10 @@ fn response(
     cancel: &AtomicBool,
     options: &[u8],
     timeout: Duration,
-) -> Result<Option<u8>, XferError> {
+) -> Result<(Option<u8>, Vec<u8>), XferError> {
     let start = Instant::now();
     let mut previous_can = false;
+    let mut ignored = Vec::new();
     while start.elapsed() < timeout {
         check_cancel(t, cancel)?;
         let mut byte = [0];
@@ -117,11 +167,14 @@ fn response(
         }
         previous_can = byte[0] == CAN;
         if options.contains(&byte[0]) {
-            return Ok(Some(byte[0]));
+            return Ok((Some(byte[0]), ignored));
+        }
+        if ignored.len() < 64 {
+            ignored.push(byte[0]);
         }
     }
     check_cancel(t, cancel)?;
-    Ok(None)
+    Ok((None, ignored))
 }
 
 impl FileTransfer for Xmodem1k {
@@ -132,16 +185,23 @@ impl FileTransfer for Xmodem1k {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(Progress),
         inject: &mut dyn FnMut() -> Option<Vec<u8>>,
+        step: &mut dyn FnMut(String),
     ) -> Result<(), XferError> {
         t.set_timeout(Duration::from_millis(10))?;
-        // 1. 等待设备发送 'C' 后再开始按包顺序发送
-        wait_for_handshake_c(t, cancel)?;
-
-        // 2. 严格按所选块大小（128 或 1024 字节）顺序发送，不回退，不设重试次数上限
         let size = self.block_size.bytes();
         let header = self.block_size.header();
+        let total_blocks = data.len().div_ceil(size);
+
+        // 1. 等待设备发送 'C' 后再开始按包顺序发送
+        step(format!(
+            "等待设备发送 'C' 握手（共 {total_blocks} 包，{size} 字节/包）…"
+        ));
+        wait_for_handshake_c(t, cancel, step)?;
+
+        // 2. 严格按所选块大小（128 或 1024 字节）顺序发送，不回退，不设重试次数上限
         let mut sent = 0;
         let mut block = 1u8;
+        let mut seq = 1usize;
         let wait = Duration::from_secs(3);
         while sent < data.len() {
             let count = size.min(data.len() - sent);
@@ -150,15 +210,56 @@ impl FileTransfer for Xmodem1k {
             frame.extend_from_slice(&data[sent..sent + count]);
             frame.resize(size + 3, 0x1a);
             frame.extend(crc16_xmodem(&frame[3..]).to_be_bytes());
+            let mut attempt = 0usize;
             loop {
                 check_cancel(t, cancel)?;
+                attempt += 1;
+                if attempt == 1 {
+                    step(format!(
+                        "第 {seq}/{total_blocks} 包 (blk={block})：正在写入 {} 字节…",
+                        frame.len()
+                    ));
+                } else {
+                    step(format!(
+                        "第 {seq}/{total_blocks} 包 (blk={block})：第 {} 次重发，正在写入 {} 字节…",
+                        attempt - 1,
+                        frame.len()
+                    ));
+                }
                 t.write_all(&frame)?;
-                if response(t, cancel, &[ACK, NAK], wait)? == Some(ACK) {
-                    break;
+                step(format!(
+                    "第 {seq}/{total_blocks} 包 (blk={block})：已写入，等待 ACK/NAK…"
+                ));
+                let (reply, ignored) = response(t, cancel, &[ACK, NAK], wait)?;
+                if !ignored.is_empty() {
+                    step(format!(
+                        "第 {seq}/{total_blocks} 包等待应答期间收到其他字节：{}",
+                        format_bytes_preview(&ignored)
+                    ));
+                }
+                match reply {
+                    Some(ACK) => {
+                        step(format!(
+                            "第 {seq}/{total_blocks} 包 (blk={block})：收到 ACK (0x06)"
+                        ));
+                        break;
+                    }
+                    Some(NAK) => {
+                        step(format!(
+                            "第 {seq}/{total_blocks} 包 (blk={block})：收到 NAK (0x15)，准备重发"
+                        ));
+                    }
+                    None => {
+                        step(format!(
+                            "第 {seq}/{total_blocks} 包 (blk={block})：等待应答超时 (3s)，准备重发"
+                        ));
+                    }
+                    _ => {}
                 }
             }
             sent += count;
             block = block.wrapping_add(1);
+            seq += 1;
             progress(Progress {
                 sent,
                 total: data.len(),
@@ -167,11 +268,34 @@ impl FileTransfer for Xmodem1k {
         }
 
         // 3. 发送 EOT 结束传输，同样不设重试次数上限
+        let mut eot_attempt = 0usize;
         loop {
             check_cancel(t, cancel)?;
+            eot_attempt += 1;
+            if eot_attempt == 1 {
+                step("所有数据包已发完，发送 EOT (0x04)，等待 ACK…".into());
+            } else {
+                step(format!(
+                    "第 {} 次重发 EOT (0x04)，等待 ACK…",
+                    eot_attempt - 1
+                ));
+            }
             t.write_all(&[EOT])?;
-            if response(t, cancel, &[ACK, NAK], wait)? == Some(ACK) {
-                return Ok(());
+            let (reply, ignored) = response(t, cancel, &[ACK, NAK], wait)?;
+            if !ignored.is_empty() {
+                step(format!(
+                    "等待 EOT 应答期间收到其他字节：{}",
+                    format_bytes_preview(&ignored)
+                ));
+            }
+            match reply {
+                Some(ACK) => {
+                    step("收到 EOT ACK (0x06)，传输完成".into());
+                    return Ok(());
+                }
+                Some(NAK) => step("EOT 收到 NAK (0x15)，准备重发".into()),
+                None => step("等待 EOT 应答超时 (3s)，准备重发".into()),
+                _ => {}
             }
         }
     }
@@ -202,6 +326,7 @@ mod tests {
             ],
         );
         let mut progress = Vec::new();
+        let mut steps = Vec::new();
         Xmodem1k::new(BlockSize::B1024)
             .send(
                 &mut t,
@@ -209,6 +334,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &mut |p| progress.push(p.sent),
                 &mut || None,
+                &mut |s| steps.push(s),
             )
             .unwrap();
         let writes = t.capture().writes();
@@ -222,6 +348,9 @@ mod tests {
         assert_eq!(writes[5][9], 0x1a);
         assert_eq!(writes[6..], [vec![EOT], vec![EOT]]);
         assert_eq!(progress, [1024, 1030]);
+        assert!(steps.iter().any(|s| s.contains("收到设备握手 'C'")));
+        assert!(steps.iter().any(|s| s.contains("收到 NAK")));
+        assert!(steps.iter().any(|s| s.contains("传输完成")));
     }
     #[test]
     fn full_transfer_128_always_uses_128_byte_blocks() {
@@ -234,6 +363,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &mut |p| progress.push(p.sent),
                 &mut || None,
+                &mut |_| {},
             )
             .unwrap();
         let writes = t.capture().writes();
@@ -258,6 +388,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &mut |_| {},
                 &mut || None,
+                &mut |_| {},
             )
             .unwrap();
         let frame = &t.capture().writes()[0];
@@ -280,6 +411,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &mut |_| {},
                 &mut || None,
+                &mut |_| {},
             )
             .unwrap();
         let writes = t.capture().writes();
@@ -296,7 +428,8 @@ mod tests {
                 b"x",
                 &AtomicBool::new(false),
                 &mut |_| {},
-                &mut || None
+                &mut || None,
+                &mut |_| {},
             ),
             Err(XferError::RemoteCancelled)
         ));
@@ -310,7 +443,8 @@ mod tests {
                 b"x",
                 &AtomicBool::new(true),
                 &mut |_| {},
-                &mut || None
+                &mut || None,
+                &mut |_| {},
             ),
             Err(XferError::Cancelled)
         ));
@@ -328,6 +462,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &mut |_| {},
                 &mut || sends.next(),
+                &mut |_| {},
             )
             .unwrap();
         let writes = t.capture().writes();

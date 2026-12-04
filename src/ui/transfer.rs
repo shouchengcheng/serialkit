@@ -1,10 +1,13 @@
 use super::theme::{self, Palette};
+use chrono::{DateTime, Local};
 use eframe::egui;
 use serialkit::{
     protocol::{xmodem::BlockSize, Progress},
     session::{Command, SessionId, SessionManager, SessionState},
 };
-use std::path::PathBuf;
+use std::{collections::VecDeque, path::PathBuf};
+
+const MAX_STEPS: usize = 200;
 
 #[derive(Default)]
 pub struct TransferDialog {
@@ -13,6 +16,7 @@ pub struct TransferDialog {
     block_size: BlockSize,
     progress: Option<Progress>,
     status: String,
+    steps: VecDeque<String>,
 }
 impl TransferDialog {
     pub fn open(&mut self) {
@@ -20,12 +24,24 @@ impl TransferDialog {
     }
     pub fn progress(&mut self, progress: Progress) {
         self.progress = Some(progress);
-        if progress.sent > 0 {
-            self.status = "传输中…".into();
+    }
+    pub fn step(&mut self, msg: String, ts: DateTime<Local>) {
+        self.status = msg.clone();
+        if self.steps.len() >= MAX_STEPS {
+            self.steps.pop_front();
         }
+        self.steps
+            .push_back(format!("[{}] {msg}", ts.format("%H:%M:%S%.3f")));
     }
     pub fn finish(&mut self, status: String) {
-        self.status = status;
+        self.status = status.clone();
+        if self.steps.len() >= MAX_STEPS {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(format!(
+            "[{}] {status}",
+            Local::now().format("%H:%M:%S%.3f")
+        ));
     }
     pub fn show(
         &mut self,
@@ -40,7 +56,7 @@ impl TransferDialog {
         egui::Window::new("Xmodem 固件上传")
             .id(egui::Id::new(("xmodem", id)))
             .collapsible(false)
-            .default_width(440.0)
+            .default_width(500.0)
             .open(&mut self.open)
             .show(ctx, |ui| {
                 ui.label(
@@ -62,6 +78,7 @@ impl TransferDialog {
                                 self.path = Some(path);
                                 self.progress = None;
                                 self.status.clear();
+                                self.steps.clear();
                             }
                         }
                         if let Some(path) = &self.path {
@@ -98,7 +115,29 @@ impl TransferDialog {
                 }
                 if !self.status.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(&self.status).color(p.text_secondary));
+                    ui.label(egui::RichText::new(&self.status).strong());
+                }
+                if !self.steps.is_empty() {
+                    ui.add_space(6.0);
+                    theme::terminal_frame(p).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("xmodem_steps")
+                            .max_height(150.0)
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for line in &self.steps {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .small()
+                                            .monospace()
+                                            .color(p.text_secondary),
+                                    );
+                                }
+                            });
+                    });
                 }
                 ui.add_space(8.0);
                 ui.separator();
@@ -121,7 +160,8 @@ impl TransferDialog {
                             ) {
                                 Ok(()) => {
                                     self.progress = None;
-                                    self.status = "等待设备发送 C 握手…".into();
+                                    self.steps.clear();
+                                    self.status = "准备开始传输…".into();
                                 }
                                 Err(e) => *notice = e.to_string(),
                             }
@@ -138,7 +178,8 @@ impl TransferDialog {
                         }
                     } else {
                         ui.label(
-                            egui::RichText::new("请先打开串口后再上传固件").color(p.text_secondary),
+                            egui::RichText::new("请先打开串口后再上传固件")
+                                .color(p.text_secondary),
                         );
                     }
                 });

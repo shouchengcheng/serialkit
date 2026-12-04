@@ -415,6 +415,11 @@ impl Worker {
         let id = self.events.id;
         let mut disconnect = None;
         self.with_log(|log| log.event(&format!("开始传输：{}", path.display()), Local::now()));
+        self.events.emit(SessionEvent::TransferStep {
+            id,
+            msg: format!("正在读取固件：{}", path.display()),
+            ts: Local::now(),
+        });
         let result = fs::read(path)
             .map_err(|e| format!("无法读取固件：{e}"))
             .and_then(|data| {
@@ -427,6 +432,11 @@ impl Worker {
                     events,
                 };
                 let total = data.len();
+                events.emit(SessionEvent::TransferStep {
+                    id,
+                    msg: format!("已读取固件 {total} 字节"),
+                    ts: Local::now(),
+                });
                 events.emit(SessionEvent::Transfer {
                     id,
                     progress: crate::protocol::Progress { sent: 0, total },
@@ -453,6 +463,13 @@ impl Worker {
                                 }
                             }
                             None
+                        },
+                        &mut |msg| {
+                            events.emit(SessionEvent::TransferStep {
+                                id,
+                                msg,
+                                ts: Local::now(),
+                            })
                         },
                     )
                     .map_err(|e| match e {
