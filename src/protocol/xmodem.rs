@@ -177,7 +177,23 @@ fn response(
     Ok((None, ignored))
 }
 
+/// 重发前清空接收缓冲中的残留字节（如重复 NAK 或杂讯），防止刚发出新包就误读旧应答。
+fn drain_rx(t: &mut dyn Transport, cancel: &AtomicBool) -> Result<(), XferError> {
+    let mut buf = [0u8; 64];
+    let mut drained = 0usize;
+    while drained < 4096 {
+        check_cancel(t, cancel)?;
+        let n = t.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        drained += n;
+    }
+    Ok(())
+}
+
 const REWIND_AFTER_NAKS: usize = 3;
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl FileTransfer for Xmodem1k {
     fn send(
@@ -204,7 +220,6 @@ impl FileTransfer for Xmodem1k {
         //    当前包连续收到多次 NAK 时，尝试回退重发前一个序号的包以恢复同步。
         let mut block_idx = 0usize;
         let mut max_block_idx = 0usize;
-        let wait = Duration::from_secs(3);
         while block_idx < total_blocks {
             max_block_idx = max_block_idx.max(block_idx);
             let offset = block_idx * size;
@@ -229,6 +244,7 @@ impl FileTransfer for Xmodem1k {
                         frame.len()
                     ));
                 } else {
+                    drain_rx(t, cancel)?;
                     step(format!(
                         "第 {seq}/{total_blocks} 包 (blk={block})：第 {} 次重发，正在写入 {} 字节…",
                         attempt - 1,
@@ -239,7 +255,7 @@ impl FileTransfer for Xmodem1k {
                 step(format!(
                     "第 {seq}/{total_blocks} 包 (blk={block})：已写入，等待 ACK/NAK…"
                 ));
-                let (reply, ignored) = response(t, cancel, &[ACK, NAK], wait)?;
+                let (reply, ignored) = response(t, cancel, &[ACK, NAK], ACK_TIMEOUT)?;
                 if !ignored.is_empty() {
                     step(format!(
                         "第 {seq}/{total_blocks} 包等待应答期间收到其他字节：{}",
@@ -264,6 +280,7 @@ impl FileTransfer for Xmodem1k {
                             step(format!(
                                 "第 {seq}/{total_blocks} 包 (blk={block}) 连续收到 {consecutive_naks} 次 NAK，尝试回退重发前一包（第 {prev_seq}/{total_blocks} 包，blk={prev_block}）"
                             ));
+                            drain_rx(t, cancel)?;
                             block_idx -= 1;
                             rewound = true;
                             break;
@@ -275,7 +292,8 @@ impl FileTransfer for Xmodem1k {
                     None => {
                         consecutive_naks = 0;
                         step(format!(
-                            "第 {seq}/{total_blocks} 包 (blk={block})：等待应答超时 (3s)，准备重发"
+                            "第 {seq}/{total_blocks} 包 (blk={block})：等待应答超时 ({}s)，准备重发",
+                            ACK_TIMEOUT.as_secs()
                         ));
                     }
                     _ => {}
@@ -301,13 +319,14 @@ impl FileTransfer for Xmodem1k {
             if eot_attempt == 1 {
                 step("所有数据包已发完，发送 EOT (0x04)，等待 ACK…".into());
             } else {
+                drain_rx(t, cancel)?;
                 step(format!(
                     "第 {} 次重发 EOT (0x04)，等待 ACK…",
                     eot_attempt - 1
                 ));
             }
             t.write_all(&[EOT])?;
-            let (reply, ignored) = response(t, cancel, &[ACK, NAK], wait)?;
+            let (reply, ignored) = response(t, cancel, &[ACK, NAK], ACK_TIMEOUT)?;
             if !ignored.is_empty() {
                 step(format!(
                     "等待 EOT 应答期间收到其他字节：{}",
@@ -320,7 +339,10 @@ impl FileTransfer for Xmodem1k {
                     return Ok(());
                 }
                 Some(NAK) => step("EOT 收到 NAK (0x15)，准备重发".into()),
-                None => step("等待 EOT 应答超时 (3s)，准备重发".into()),
+                None => step(format!(
+                    "等待 EOT 应答超时 ({}s)，准备重发",
+                    ACK_TIMEOUT.as_secs()
+                )),
                 _ => {}
             }
         }

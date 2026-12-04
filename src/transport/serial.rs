@@ -7,7 +7,10 @@ use std::{
 
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct SerialTransport(Box<dyn serialport::SerialPort>);
+pub struct SerialTransport {
+    port: Box<dyn serialport::SerialPort>,
+    read_timeout: Duration,
+}
 
 impl SerialTransport {
     pub fn open(cfg: &PortConfig, timeout: Duration) -> io::Result<Self> {
@@ -34,14 +37,18 @@ impl SerialTransport {
             })
             .timeout(timeout)
             .open()?;
-        Ok(Self(port))
+        Ok(Self {
+            port,
+            read_timeout: timeout,
+        })
     }
 }
 
-/// 串口为了保持读循环响应，打开时设置了较短的统一超时（10 ms）。
-/// 在 Windows 上该超时同时作用于 WriteFile：当 Xmodem-1K 等大块写入填满驱动发送缓冲时，
-/// 10 ms 内可能只写出部分字节甚至 0 字节，直接调 `Write::write_all` 会立刻报 `WriteZero`
-///（`failed to write whole buffer`）或 `TimedOut`。此处在有进展时持续重试，仅在连续无进展超过阈值时超时。
+/// 串口为了保持读循环响应，打开时设置了较短的读超时（10 ms）。
+/// 在 Windows 上 `serialport::set_timeout` 会同时设置 `WriteTotalTimeoutConstant`，
+/// 若写大包（如 Xmodem-1K 的 1029 字节，115200 bps 需 ~89 ms）时仍用 10 ms 超时，
+/// Windows 会在 10 ms 时取消正在传输的 USB WriteFile IRP，导致部分驱动丢字节或粘包。
+/// 因此写入前临时放宽超时至 `WRITE_STALL_TIMEOUT`，写完后恢复原读超时，并兼容部分写入重试。
 fn write_all_with_retry<W: io::Write + ?Sized>(
     writer: &mut W,
     mut data: &[u8],
@@ -83,7 +90,7 @@ fn write_all_with_retry<W: io::Write + ?Sized>(
 
 impl Transport for SerialTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.0.read(buf) {
+        match self.port.read(buf) {
             Ok(0) if !buf.is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
             Err(e)
                 if matches!(
@@ -97,10 +104,20 @@ impl Transport for SerialTransport {
         }
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        write_all_with_retry(&mut *self.0, data, WRITE_STALL_TIMEOUT)
+        let raised = self.read_timeout < WRITE_STALL_TIMEOUT;
+        if raised {
+            self.port.set_timeout(WRITE_STALL_TIMEOUT)?;
+        }
+        let result = write_all_with_retry(&mut *self.port, data, WRITE_STALL_TIMEOUT);
+        if raised {
+            let _ = self.port.set_timeout(self.read_timeout);
+        }
+        result
     }
     fn set_timeout(&mut self, t: Duration) -> io::Result<()> {
-        Ok(self.0.set_timeout(t)?)
+        self.port.set_timeout(t)?;
+        self.read_timeout = t;
+        Ok(())
     }
 }
 
