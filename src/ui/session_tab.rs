@@ -263,7 +263,7 @@ impl SessionTab {
                                         egui::Checkbox::new(&mut enabled, "启用日志"),
                                     )
                                     .changed();
-                                ui.checkbox(&mut self.log.log_tx, "记录 TX");
+
                                 let mut mb = self.log.max_size_mb.unwrap_or(0);
                                 if ui
                                     .add(

@@ -16,7 +16,7 @@ pub enum Dir {
 impl Dir {
     fn label(self) -> &'static str {
         match self {
-            Self::Rx => "RX",
+            Self::Rx => "",
             Self::Tx => "TX",
             Self::TransferTx => "TX(传输中)",
         }
@@ -98,7 +98,6 @@ fn archive(path: &Path, n: u8) -> PathBuf {
 
 pub struct LogSink {
     writer: Writer,
-    log_tx: bool,
     lines: [Line; 3],
     streaming: Option<Dir>,
     last_flush: Instant,
@@ -118,18 +117,18 @@ impl LogSink {
         writer.rotate_if_needed()?;
         Ok(Self {
             writer,
-            log_tx: cfg.log_tx,
             lines: Default::default(),
             streaming: None,
             last_flush: Instant::now(),
         })
     }
     fn prefix(&mut self, dir: &str, now: DateTime<Local>) -> io::Result<()> {
-        write!(
-            self.writer,
-            "[{}] {dir}: ",
-            now.format("%Y-%m-%d %H:%M:%S%.3f")
-        )
+        let ts = now.format("%Y-%m-%d %H:%M:%S%.3f");
+        if dir.is_empty() {
+            write!(self.writer, "[{ts}] ")
+        } else {
+            write!(self.writer, "[{ts}] {dir}: ")
+        }
     }
     fn end(&mut self, dir: Dir, now: DateTime<Local>, explicit: bool) -> io::Result<()> {
         let i = dir.index();
@@ -152,7 +151,8 @@ impl LogSink {
         Ok(())
     }
     pub fn feed(&mut self, dir: Dir, data: &[u8], now: DateTime<Local>) -> io::Result<()> {
-        if !matches!(dir, Dir::Rx) && !self.log_tx {
+        // 日志只记录接收内容，不记录 TX
+        if !matches!(dir, Dir::Rx) {
             return Ok(());
         }
         let clock = Instant::now();
@@ -266,16 +266,7 @@ mod tests {
             .lines()
             .map(|l| l.split_once("] ").unwrap().1)
             .collect();
-        assert_eq!(
-            lines,
-            [
-                "RX: one",
-                "RX: two",
-                "TX(传输中): ping",
-                "EVENT: 结束传输",
-                "RX: last"
-            ]
-        );
+        assert_eq!(lines, ["one", "two", "EVENT: 结束传输", "last"]);
     }
 
     #[test]
@@ -287,7 +278,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        log.writer.max_size = Some(45);
+        log.writer.max_size = Some(40);
         let now = Local::now();
         for n in 0..7 {
             log.feed(Dir::Rx, b"\x1b[3", now).unwrap();
@@ -300,10 +291,10 @@ mod tests {
         }
         log.feed(Dir::Rx, b"new log\n", now).unwrap();
         log.finish(now).unwrap();
-        assert!(fs::read_to_string(&path).unwrap().contains("RX: new log"));
+        assert!(fs::read_to_string(&path).unwrap().contains("new log"));
         for n in 1..=5 {
             let text = fs::read_to_string(archive(&path, n)).unwrap();
-            assert!(text.contains(&format!("RX: message number {}\n", 7 - n)));
+            assert!(text.contains(&format!("] message number {}\n", 7 - n)));
             assert!(!text.contains('\x1b'));
         }
         assert!(!archive(&path, 6).exists());

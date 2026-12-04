@@ -302,7 +302,7 @@ mod tests {
         assert!(
             log.contains("EVENT: 串口断开")
                 && log.contains("EVENT: 已重连")
-                && log.contains("RX: after")
+                && log.contains("] after")
         );
     }
 

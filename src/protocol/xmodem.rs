@@ -389,7 +389,7 @@ mod tests {
         // 5 次首包（4 NAK + 1 ACK）均为 STX 1024 字节块
         assert!(writes[..5]
             .iter()
-            .all(|w| w.len() == 1029 && &w[..3] == &[STX, 1, 254]));
+            .all(|w| w.len() == 1029 && w[..3] == [STX, 1, 254]));
         // 尾包同样保持 STX 1024 字节块，第 6 字节后填充 0x1A
         assert_eq!(writes[5].len(), 1029);
         assert_eq!(&writes[5][..3], &[STX, 2, 253]);
