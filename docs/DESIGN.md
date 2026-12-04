@@ -26,6 +26,8 @@
 
 **R9（新增）UI 界面布局优化**：会话面板改用嵌套 `TopBottomPanel::top/bottom(...).show_inside` 与 `CentralPanel::default().show_inside` 自动分配高度，消除硬编码高度导致的发送栏裁切或底部留白；顶部收拢为连接主栏、可折叠「参数与日志」分组、合并后的显示/搜索工具栏；支持标签栏右侧切换快捷栏显隐，底部状态栏展示当前会话摘要与可清除通知，统一各弹窗表单宽度与空态提示。计划见 `docs/plans/2026-12-01-ui-layout-optimization.md`。
 
+**R10（新增）Apple Design 风格 UI 重构**：引入 `ui/theme.rs` 实现浅色/深色自适应分层材质（窗口栏、侧边栏、圆角卡片、高对比终端画布）与系统语义色；标签栏支持浅/深色即时切换与胶囊高亮；`文本/HEX`、`匹配/正则`、发送格式改用分段控件；默认收起高级参数卡片以突出高频连接与终端主路径，选择冻结提示升级为着色胶囊条。计划见 `docs/plans/2026-12-03-apple-design-ui.md`。
+
 ## 2. 实施难度评估
 
 | 模块 | 难度 | 风险点 |
@@ -81,7 +83,8 @@ src/
   protocol/mod.rs         trait FileTransfer, Progress
   protocol/xmodem.rs      Xmodem-1K 发送状态机 + CRC16
   view/mod.rs             RxBuffer（有上限）, DisplayMode{Text,Hex}, 格式化
-  ui/app.rs               顶层：会话标签页、新建会话、全局快捷栏
+  ui/app.rs               顶层：会话标签页、新建会话、全局快捷栏、浅/深色主题切换
+  ui/theme.rs             Apple Design 分层材质、浅/深色配色、分段控件与语义徽章
   ui/session_tab.rs       单会话面板：参数、接收区、发送框、日志设置
   ui/quickbar.rs          快捷按钮栏 + 编辑对话框
   ui/transfer.rs          Xmodem 上传对话框 + 进度条

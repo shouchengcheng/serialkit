@@ -1,3 +1,4 @@
+use super::theme::{self, Palette};
 use eframe::egui;
 use serialkit::session::{script, Command, SessionId, SessionManager, SessionState};
 
@@ -15,13 +16,14 @@ impl ScriptDialog {
         id: Option<SessionId>,
         mgr: &mut SessionManager,
         notice: &mut String,
+        p: Palette,
     ) {
         let running = &mut self.running;
         let state = id.and_then(|id| mgr.state(id));
         egui::Window::new("脚本发送")
             .id(ui.make_persistent_id("script"))
             .collapsible(false)
-            .default_width(420.0)
+            .default_width(440.0)
             .open(&mut self.open)
             .show(ui.ctx(), |ui| {
                 ui.label(
@@ -29,9 +31,9 @@ impl ScriptDialog {
                         r"每行发送一条；支持 \r \n \xHH。delay 500 等待 500 ms，# 开头为注释。",
                     )
                     .small()
-                    .weak(),
+                    .color(p.text_secondary),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::multiline(text)
                         .desired_rows(10)
@@ -39,21 +41,27 @@ impl ScriptDialog {
                         .code_editor(),
                 );
                 if *running {
-                    ui.add_space(4.0);
-                    ui.label(if state == Some(SessionState::Transferring) {
-                        "传输中 · 脚本暂停"
+                    ui.add_space(6.0);
+                    if state == Some(SessionState::Transferring) {
+                        theme::status_pill(ui, "传输中 · 脚本暂停", p.amber, p.amber_bg);
                     } else {
-                        "脚本运行中"
-                    });
+                        theme::status_pill(
+                            ui,
+                            "● 脚本运行中",
+                            p.green,
+                            p.green.gamma_multiply(0.16),
+                        );
+                    }
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if let Some(id) = id {
                         if ui
                             .add_enabled(
                                 !*running && state == Some(SessionState::Open),
-                                egui::Button::new("运行"),
+                                theme::accent_button("运行脚本", p.accent),
                             )
                             .clicked()
                         {
@@ -69,13 +77,15 @@ impl ScriptDialog {
                             }
                         }
                         if ui
-                            .add_enabled(*running, egui::Button::new("停止"))
+                            .add_enabled(*running, theme::accent_button("停止", p.red_fill))
                             .clicked()
                         {
                             super::session_tab::report(mgr.route(id, Command::StopScript), notice);
                         }
                     } else {
-                        ui.label(egui::RichText::new("请先打开串口后再运行脚本").weak());
+                        ui.label(
+                            egui::RichText::new("请先打开串口后再运行脚本").color(p.text_secondary),
+                        );
                     }
                 });
             });

@@ -1,6 +1,7 @@
 use super::{
     quickbar::{Action, QuickBar},
     session_tab::{report, SessionTab},
+    theme::{self, Palette, ThemeMode},
 };
 use eframe::egui;
 use serialkit::{
@@ -16,6 +17,7 @@ pub struct SerialKit {
     quick_buttons: Vec<QuickButton>,
     quick_bar: QuickBar,
     show_quickbar: bool,
+    theme: ThemeMode,
     manager: SessionManager,
     ports: Vec<String>,
     notice: String,
@@ -61,6 +63,8 @@ fn install_fonts(ctx: &egui::Context) {
 impl SerialKit {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_fonts(&cc.egui_ctx);
+        let theme = ThemeMode::default();
+        theme::apply(&cc.egui_ctx, theme);
         let ctx = cc.egui_ctx.clone();
         let mut notice = String::new();
         let cfg_path = AppConfig::path()
@@ -90,6 +94,7 @@ impl SerialKit {
             quick_buttons: cfg.quick_buttons,
             quick_bar: QuickBar::default(),
             show_quickbar: true,
+            theme,
             manager: SessionManager::new(move || ctx.request_repaint()),
             ports,
             notice,
@@ -206,123 +211,209 @@ impl SerialKit {
     }
 }
 
+fn notice_color(notice: &str, p: Palette) -> egui::Color32 {
+    if notice.is_empty() {
+        p.text_secondary
+    } else if notice.contains("失败")
+        || notice.contains("错误")
+        || notice.contains("无效")
+        || notice.contains("未打开")
+        || notice.contains("未就绪")
+        || notice.contains("未完成")
+        || notice.contains("不能为空")
+    {
+        p.red
+    } else if notice.contains("完成") || notice.contains("已重连") || notice.contains("已复制")
+    {
+        p.green
+    } else {
+        p.amber
+    }
+}
+
 impl eframe::App for SerialKit {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events();
+        let p = self.theme.palette();
         let mut changed = false;
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (i, tab) in self.tabs.iter().enumerate() {
-                    let name = &tab.cfg.port.port_name;
-                    let base = if name.is_empty() {
-                        format!("会话 {}", i + 1)
-                    } else {
-                        name.clone()
-                    };
-                    let mut job = egui::text::LayoutJob::default();
-                    let font = egui::TextStyle::Button.resolve(ui.style());
-                    let text_color = if self.active == i {
-                        ui.visuals().strong_text_color()
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    job.append(
-                        &base,
-                        0.0,
-                        egui::TextFormat::simple(font.clone(), text_color),
-                    );
-                    let badge = match tab.id.and_then(|id| self.manager.state(id)) {
-                        Some(SessionState::Transferring) => {
-                            Some((" ↑", egui::Color32::from_rgb(96, 156, 255)))
+
+        egui::TopBottomPanel::top("tabs")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (i, tab) in self.tabs.iter().enumerate() {
+                        let name = &tab.cfg.port.port_name;
+                        let base = if name.is_empty() {
+                            format!("会话 {}", i + 1)
+                        } else {
+                            name.clone()
+                        };
+                        let active = self.active == i;
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let text_color = if active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        };
+                        job.append(
+                            &base,
+                            0.0,
+                            egui::TextFormat::simple(font.clone(), text_color),
+                        );
+                        let badge = match tab.id.and_then(|id| self.manager.state(id)) {
+                            Some(SessionState::Transferring) => Some((" ↑", p.accent)),
+                            Some(SessionState::Open) => Some((" ●", p.green)),
+                            Some(SessionState::Reconnecting) => Some((" ⟳", p.amber)),
+                            Some(_) => Some((" …", p.text_secondary)),
+                            None => None,
+                        };
+                        if let Some((sym, color)) = badge {
+                            job.append(sym, 0.0, egui::TextFormat::simple(font, color));
                         }
-                        Some(SessionState::Open) => {
-                            Some((" ●", egui::Color32::from_rgb(35, 185, 110)))
+                        let btn = egui::Button::new(job)
+                            .fill(if active {
+                                p.segment_active
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(if active {
+                                egui::Stroke::new(1.0_f32, p.hairline)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(egui::CornerRadius::same(7));
+                        if ui.add(btn).clicked() {
+                            self.active = i;
                         }
-                        Some(SessionState::Reconnecting) => {
-                            Some((" ⟳", egui::Color32::from_rgb(230, 165, 30)))
-                        }
-                        Some(_) => Some((" …", ui.visuals().weak_text_color())),
-                        None => None,
-                    };
-                    if let Some((sym, color)) = badge {
-                        job.append(sym, 0.0, egui::TextFormat::simple(font, color));
                     }
-                    if ui.selectable_label(self.active == i, job).clicked() {
-                        self.active = i;
+                    ui.separator();
+                    if ui.button("＋").on_hover_text("新建会话").clicked() {
+                        self.active = self.tabs.len();
+                        self.tabs.push(SessionTab::new(SessionConfig::default()));
+                        changed = true;
                     }
-                }
-                ui.separator();
-                if ui.button("＋ 新建会话").clicked() {
-                    self.active = self.tabs.len();
-                    self.tabs.push(SessionTab::new(SessionConfig::default()));
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(
-                        self.tabs[self.active].id.is_none() && self.tabs.len() > 1,
-                        egui::Button::new("移除标签"),
-                    )
-                    .clicked()
-                {
-                    self.tabs.remove(self.active);
-                    self.active = self.active.min(self.tabs.len() - 1);
-                    changed = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_label = if self.show_quickbar {
-                        "隐藏快捷栏 ▸"
-                    } else {
-                        "◂ 显示快捷栏"
-                    };
                     if ui
-                        .selectable_label(self.show_quickbar, toggle_label)
+                        .add_enabled(
+                            self.tabs[self.active].id.is_none() && self.tabs.len() > 1,
+                            egui::Button::new("移除"),
+                        )
+                        .on_hover_text("移除当前已关闭的会话标签")
                         .clicked()
                     {
-                        self.show_quickbar = !self.show_quickbar;
+                        self.tabs.remove(self.active);
+                        self.active = self.active.min(self.tabs.len() - 1);
+                        changed = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_label = if self.show_quickbar {
+                            "快捷栏 ▸"
+                        } else {
+                            "◂ 快捷栏"
+                        };
+                        if ui
+                            .selectable_label(self.show_quickbar, toggle_label)
+                            .on_hover_text("显示或隐藏右侧快捷发送栏")
+                            .clicked()
+                        {
+                            self.show_quickbar = !self.show_quickbar;
+                        }
+                        let theme_label = match self.theme {
+                            ThemeMode::Dark => "浅色",
+                            ThemeMode::Light => "深色",
+                        };
+                        if ui
+                            .button(theme_label)
+                            .on_hover_text("切换浅色 / 深色外观")
+                            .clicked()
+                        {
+                            self.theme = self.theme.toggle();
+                            theme::apply(ctx, self.theme);
+                        }
+                    });
                 });
             });
-        });
+
         if self.show_quickbar {
             egui::SidePanel::right("quickbar")
                 .resizable(true)
-                .default_width(180.0)
-                .min_width(130.0)
+                .default_width(196.0)
+                .min_width(145.0)
                 .max_width(360.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.sidebar_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .inner_margin(egui::Margin::symmetric(12, 10)),
+                )
                 .show(ctx, |ui| {
-                    match self.quick_bar.show(ui, &mut self.quick_buttons) {
+                    match self.quick_bar.show(ui, &mut self.quick_buttons, p) {
                         Some(Action::Send(button)) => self.quick_send(button),
                         Some(Action::Changed) => changed = true,
                         None => {}
                     }
                 });
         }
-        egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if self.notice.is_empty() {
-                    ui.label(egui::RichText::new("就绪").weak());
-                } else {
-                    ui.label(&self.notice);
-                    if ui.small_button("✖").on_hover_text("清除提示").clicked() {
-                        self.notice.clear();
+
+        egui::TopBottomPanel::bottom("notice")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.chrome_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_color = notice_color(&self.notice, p);
+                    ui.label(egui::RichText::new("●").small().color(dot_color));
+                    if self.notice.is_empty() {
+                        ui.label(egui::RichText::new("就绪").small().color(p.text_secondary));
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&self.notice)
+                                .small()
+                                .color(p.text_primary),
+                        );
+                        if ui.small_button("✖").on_hover_text("清除提示").clicked() {
+                            self.notice.clear();
+                        }
                     }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let summary = self.tabs[self.active].status_summary(&self.manager);
-                    ui.label(egui::RichText::new(summary).small().weak());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let summary = self.tabs[self.active].status_summary(&self.manager);
+                        ui.label(
+                            egui::RichText::new(summary)
+                                .small()
+                                .monospace()
+                                .color(p.text_secondary),
+                        );
+                    });
                 });
             });
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.push_id(self.active, |ui| {
-                changed |= self.tabs[self.active].show(
-                    ui,
-                    &mut self.manager,
-                    &mut self.ports,
-                    &mut self.notice,
-                );
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.window_bg)
+                    .inner_margin(egui::Margin::symmetric(12, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.push_id(self.active, |ui| {
+                    changed |= self.tabs[self.active].show(
+                        ui,
+                        &mut self.manager,
+                        &mut self.ports,
+                        &mut self.notice,
+                        p,
+                    );
+                });
             });
-        });
+
         if changed {
             self.save_config();
         }

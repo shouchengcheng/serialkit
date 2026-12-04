@@ -1,3 +1,4 @@
+use super::theme::{self, Palette};
 use eframe::egui;
 use serialkit::{
     protocol::Progress,
@@ -29,12 +30,13 @@ impl TransferDialog {
         state: Option<SessionState>,
         mgr: &mut SessionManager,
         notice: &mut String,
+        p: Palette,
     ) {
         let running = state == Some(SessionState::Transferring);
         egui::Window::new("Xmodem-1K 固件上传")
             .id(egui::Id::new(("xmodem", id)))
             .collapsible(false)
-            .default_width(420.0)
+            .default_width(440.0)
             .open(&mut self.open)
             .show(ctx, |ui| {
                 ui.label(
@@ -42,50 +44,55 @@ impl TransferDialog {
                         "请先让设备进入 Xmodem 接收模式。点击开始将向当前串口写入固件。",
                     )
                     .small()
-                    .weak(),
+                    .color(p.text_secondary),
                 );
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(!running, egui::Button::new("选择固件…"))
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            self.path = Some(path);
-                            self.progress = None;
-                            self.status.clear();
+                ui.add_space(8.0);
+                theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!running, egui::Button::new("选择固件…"))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                self.path = Some(path);
+                                self.progress = None;
+                                self.status.clear();
+                            }
                         }
-                    }
-                    if let Some(path) = &self.path {
-                        ui.label(path.display().to_string());
-                    } else {
-                        ui.label(egui::RichText::new("未选择文件").weak());
-                    }
+                        if let Some(path) = &self.path {
+                            ui.label(egui::RichText::new(path.display().to_string()).monospace());
+                        } else {
+                            ui.label(egui::RichText::new("未选择固件文件").color(p.text_secondary));
+                        }
+                    });
                 });
-                if let Some(p) = self.progress {
-                    ui.add_space(6.0);
-                    let fraction = if p.total == 0 {
+                if let Some(prog) = self.progress {
+                    ui.add_space(8.0);
+                    let fraction = if prog.total == 0 {
                         0.0
                     } else {
-                        p.sent as f32 / p.total as f32
+                        prog.sent as f32 / prog.total as f32
                     };
                     ui.add(
                         egui::ProgressBar::new(fraction)
-                            .text(format!("{} / {} 字节", p.sent, p.total)),
+                            .fill(p.accent)
+                            .text(format!("{} / {} 字节", prog.sent, prog.total)),
                     );
                 }
                 if !self.status.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(&self.status);
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(&self.status).color(p.text_secondary));
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if let Some(id) = id {
                         if ui
                             .add_enabled(
                                 state == Some(SessionState::Open) && self.path.is_some(),
-                                egui::Button::new("开始上传"),
+                                theme::accent_button("开始上传", p.accent),
                             )
                             .clicked()
                         {
@@ -103,7 +110,7 @@ impl TransferDialog {
                             }
                         }
                         if ui
-                            .add_enabled(running, egui::Button::new("取消传输"))
+                            .add_enabled(running, theme::accent_button("取消传输", p.red_fill))
                             .clicked()
                         {
                             super::session_tab::report(
@@ -113,7 +120,9 @@ impl TransferDialog {
                             self.status = "正在取消…".into();
                         }
                     } else {
-                        ui.label(egui::RichText::new("请先打开串口后再上传固件").weak());
+                        ui.label(
+                            egui::RichText::new("请先打开串口后再上传固件").color(p.text_secondary),
+                        );
                     }
                 });
             });
