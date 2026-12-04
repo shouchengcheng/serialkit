@@ -1,6 +1,11 @@
 use super::Transport;
 use crate::config::{DataBits, FlowControl, Parity, PortConfig, StopBits};
-use std::{io, time::Duration};
+use std::{
+    io, thread,
+    time::{Duration, Instant},
+};
+
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct SerialTransport(Box<dyn serialport::SerialPort>);
 
@@ -33,6 +38,49 @@ impl SerialTransport {
     }
 }
 
+/// 串口为了保持读循环响应，打开时设置了较短的统一超时（10 ms）。
+/// 在 Windows 上该超时同时作用于 WriteFile：当 Xmodem-1K 等大块写入填满驱动发送缓冲时，
+/// 10 ms 内可能只写出部分字节甚至 0 字节，直接调 `Write::write_all` 会立刻报 `WriteZero`
+///（`failed to write whole buffer`）或 `TimedOut`。此处在有进展时持续重试，仅在连续无进展超过阈值时超时。
+fn write_all_with_retry<W: io::Write + ?Sized>(
+    writer: &mut W,
+    mut data: &[u8],
+    stall_timeout: Duration,
+) -> io::Result<()> {
+    let mut last_progress = Instant::now();
+    while !data.is_empty() {
+        match writer.write(data) {
+            Ok(0) => {
+                if last_progress.elapsed() >= stall_timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "串口写入超时（缓冲区持续未就绪）",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(n) => {
+                data = &data[n..];
+                last_progress = Instant::now();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if last_progress.elapsed() >= stall_timeout {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl Transport for SerialTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf) {
@@ -49,9 +97,73 @@ impl Transport for SerialTransport {
         }
     }
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
-        self.0.write_all(data)
+        write_all_with_retry(&mut *self.0, data, WRITE_STALL_TIMEOUT)
     }
     fn set_timeout(&mut self, t: Duration) -> io::Result<()> {
         Ok(self.0.set_timeout(t)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptedWriter {
+        steps: VecDeque<io::Result<usize>>,
+        written: Vec<u8>,
+    }
+    impl io::Write for ScriptedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.steps.pop_front().unwrap_or(Ok(0)) {
+                Ok(n) => {
+                    let take = n.min(buf.len());
+                    self.written.extend_from_slice(&buf[..take]);
+                    Ok(take)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_retries_partial_zero_and_timeouts() {
+        let mut w = ScriptedWriter {
+            steps: VecDeque::from([
+                Ok(4),
+                Ok(0),
+                Err(io::ErrorKind::TimedOut.into()),
+                Err(io::ErrorKind::WouldBlock.into()),
+                Ok(3),
+                Err(io::ErrorKind::Interrupted.into()),
+                Ok(5),
+            ]),
+            written: Vec::new(),
+        };
+        write_all_with_retry(&mut w, b"hello world!", Duration::from_secs(1)).unwrap();
+        assert_eq!(w.written, b"hello world!");
+    }
+
+    #[test]
+    fn write_fails_after_stall_timeout() {
+        let mut w = ScriptedWriter {
+            steps: VecDeque::new(),
+            written: Vec::new(),
+        };
+        let err = write_all_with_retry(&mut w, b"abc", Duration::from_millis(15)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn write_propagates_hard_error_immediately() {
+        let mut w = ScriptedWriter {
+            steps: VecDeque::from([Err(io::ErrorKind::BrokenPipe.into())]),
+            written: Vec::new(),
+        };
+        let err = write_all_with_retry(&mut w, b"abc", Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }
