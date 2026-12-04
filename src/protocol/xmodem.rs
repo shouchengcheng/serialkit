@@ -177,6 +177,8 @@ fn response(
     Ok((None, ignored))
 }
 
+const REWIND_AFTER_NAKS: usize = 3;
+
 impl FileTransfer for Xmodem1k {
     fn send(
         &mut self,
@@ -198,19 +200,26 @@ impl FileTransfer for Xmodem1k {
         ));
         wait_for_handshake_c(t, cancel, step)?;
 
-        // 2. 严格按所选块大小（128 或 1024 字节）顺序发送，不回退，不设重试次数上限
-        let mut sent = 0;
-        let mut block = 1u8;
-        let mut seq = 1usize;
+        // 2. 严格按所选块大小（128 或 1024 字节）顺序发送，不回退块大小，不设重试次数上限；
+        //    当前包连续收到多次 NAK 时，尝试回退重发前一个序号的包以恢复同步。
+        let mut block_idx = 0usize;
+        let mut max_block_idx = 0usize;
         let wait = Duration::from_secs(3);
-        while sent < data.len() {
-            let count = size.min(data.len() - sent);
+        while block_idx < total_blocks {
+            max_block_idx = max_block_idx.max(block_idx);
+            let offset = block_idx * size;
+            let count = size.min(data.len() - offset);
+            let seq = block_idx + 1;
+            let block = (seq & 0xff) as u8;
             let mut frame = Vec::with_capacity(size + 5);
             frame.extend([header, block, !block]);
-            frame.extend_from_slice(&data[sent..sent + count]);
+            frame.extend_from_slice(&data[offset..offset + count]);
             frame.resize(size + 3, 0x1a);
             frame.extend(crc16_xmodem(&frame[3..]).to_be_bytes());
+
             let mut attempt = 0usize;
+            let mut consecutive_naks = 0usize;
+            let mut rewound = false;
             loop {
                 check_cancel(t, cancel)?;
                 attempt += 1;
@@ -245,11 +254,26 @@ impl FileTransfer for Xmodem1k {
                         break;
                     }
                     Some(NAK) => {
+                        consecutive_naks += 1;
+                        if consecutive_naks >= REWIND_AFTER_NAKS
+                            && block_idx > 0
+                            && block_idx == max_block_idx
+                        {
+                            let prev_seq = seq - 1;
+                            let prev_block = (prev_seq & 0xff) as u8;
+                            step(format!(
+                                "第 {seq}/{total_blocks} 包 (blk={block}) 连续收到 {consecutive_naks} 次 NAK，尝试回退重发前一包（第 {prev_seq}/{total_blocks} 包，blk={prev_block}）"
+                            ));
+                            block_idx -= 1;
+                            rewound = true;
+                            break;
+                        }
                         step(format!(
                             "第 {seq}/{total_blocks} 包 (blk={block})：收到 NAK (0x15)，准备重发"
                         ));
                     }
                     None => {
+                        consecutive_naks = 0;
                         step(format!(
                             "第 {seq}/{total_blocks} 包 (blk={block})：等待应答超时 (3s)，准备重发"
                         ));
@@ -257,9 +281,11 @@ impl FileTransfer for Xmodem1k {
                     _ => {}
                 }
             }
-            sent += count;
-            block = block.wrapping_add(1);
-            seq += 1;
+            if rewound {
+                continue;
+            }
+            block_idx += 1;
+            let sent = (block_idx * size).min(data.len());
             progress(Progress {
                 sent,
                 total: data.len(),
@@ -469,5 +495,38 @@ mod tests {
         assert_eq!(writes[0][0], STX);
         assert_eq!(writes[1..3], [b"one", b"two"]);
         assert_eq!(writes[3][0], STX);
+    }
+    #[test]
+    fn rewinds_to_previous_block_after_repeated_naks() {
+        // 第 1、2 包 ACK；第 3 包连续 3 次 NAK -> 回退重发第 2 包 -> ACK -> 再发第 3 包 -> ACK -> EOT ACK
+        let mut t = MockTransport::scripted(
+            b"C",
+            [
+                vec![ACK],
+                vec![ACK],
+                vec![NAK],
+                vec![NAK],
+                vec![NAK],
+                vec![ACK],
+                vec![ACK],
+                vec![ACK],
+            ],
+        );
+        let mut steps = Vec::new();
+        Xmodem1k::new(BlockSize::B128)
+            .send(
+                &mut t,
+                &[9; 300],
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut || None,
+                &mut |s| steps.push(s),
+            )
+            .unwrap();
+        let writes = t.capture().writes();
+        let seqs: Vec<u8> = writes[..7].iter().map(|w| w[1]).collect();
+        assert_eq!(seqs, [1, 2, 3, 3, 3, 2, 3]);
+        assert_eq!(writes[7], vec![EOT]);
+        assert!(steps.iter().any(|s| s.contains("回退重发前一包")));
     }
 }
