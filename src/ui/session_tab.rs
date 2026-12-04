@@ -29,6 +29,8 @@ pub struct SessionTab {
     show_settings: bool,
     /// 选择期间冻结显示：(冻结时的总行数, 可见行范围, 已合并文本)
     frozen: Option<(usize, std::ops::Range<usize>, egui::text::LayoutJob)>,
+    /// 最近一次非空选区文本，避免 egui 在右键按下时重置选区导致复制错误内容
+    selected_text: Option<String>,
 }
 
 impl SessionTab {
@@ -51,6 +53,7 @@ impl SessionTab {
             search_regex: false,
             show_settings: false,
             frozen: None,
+            selected_text: None,
         }
     }
 
@@ -303,6 +306,7 @@ impl SessionTab {
                     if ui.button("清屏").clicked() {
                         self.rx.clear();
                         self.frozen = None;
+                        self.selected_text = None;
                     }
                     ui.checkbox(&mut self.autoscroll, "自动滚动");
                     ui.checkbox(&mut self.timestamps, "时间戳");
@@ -472,30 +476,30 @@ impl SessionTab {
             .show_inside(ui, |ui| {
                 theme::terminal_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    // 选中后右键自动复制：在行渲染前注入 Copy 事件，egui 的标签选区会把选中文本写入剪贴板。
-                    // 左键按下开始选择时冻结显示，避免新数据滚动导致选区错位；右键复制后解冻。
+                    // 左键按下开始选择时冻结显示，避免新数据滚动导致选区错位；
+                    // 使用只读 TextEdit 精确追踪选区文本，避免 egui 在右键按下时将选区折叠为空导致复制整屏。
                     let rx_rect = ui.available_rect_before_wrap();
                     let hovered = ui.rect_contains_pointer(rx_rect);
-                    if hovered && ui.input(|i| i.pointer.primary_pressed()) {
+                    let (
+                        primary_pressed,
+                        primary_released,
+                        secondary_pressed,
+                        secondary_down,
+                        secondary_clicked,
+                        escape_pressed,
+                    ) = ui.input(|i| {
+                        (
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_released(),
+                            i.pointer.secondary_pressed(),
+                            i.pointer.secondary_down(),
+                            i.pointer.secondary_clicked(),
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if hovered && primary_pressed {
                         self.frozen = Some((total, 0..0, Default::default()));
-                    }
-                    let mut unfreeze = false;
-                    if hovered && ui.input(|i| i.pointer.secondary_clicked()) {
-                        ui.ctx().input_mut(|i| i.events.push(egui::Event::Copy));
-                        *notice = "已复制选中内容".into();
-                        unfreeze = true;
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        unfreeze = true;
-                    }
-                    if !unfreeze && self.frozen.is_some() {
-                        theme::status_pill(
-                            ui,
-                            "⏸ 选择中，显示已暂停 — 右键复制或按 Esc 恢复",
-                            p.amber,
-                            p.amber_bg,
-                        );
-                        ui.add_space(4.0);
+                        self.selected_text = None;
                     }
                     let total = self.frozen.as_ref().map_or(total, |f| f.0);
                     if total == 0 {
@@ -515,48 +519,83 @@ impl SessionTab {
                             .stick_to_bottom(self.autoscroll && self.frozen.is_none())
                             .show_rows(ui, row_height, total, |ui, rows| {
                                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    // 可见行合并为一个多行 Label：选区落在同一 galley 内，跨行选择/复制完整。
-                                    if let Some((_, r, job)) = &self.frozen {
-                                        if *r == rows && !job.text.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(job.clone())
-                                                    .wrap()
-                                                    .selectable(true),
-                                            );
-                                            return;
+                                    let job = if let Some((_, _, frozen_job)) = &self.frozen {
+                                        if !frozen_job.text.is_empty() {
+                                            frozen_job.clone()
+                                        } else {
+                                            self.merge_rows(ui, rows.clone(), filter.as_deref())
                                         }
-                                    }
-                                    let mut merged = egui::text::LayoutJob::default();
-                                    for (n, index) in rows.clone().enumerate() {
-                                        let index = filter.as_ref().map_or(index, |h| h[index]);
-                                        let job = self.receive_row(ui, index);
-                                        if n > 0 {
-                                            let fmt = job
-                                                .sections
-                                                .first()
-                                                .map(|s| s.format.clone())
-                                                .unwrap_or_default();
-                                            merged.append("\n", 0.0, fmt);
-                                        }
-                                        for s in &job.sections {
-                                            merged.append(
-                                                &job.text[s.byte_range.clone()],
-                                                s.leading_space,
-                                                s.format.clone(),
-                                            );
-                                        }
-                                    }
+                                    } else {
+                                        self.merge_rows(ui, rows.clone(), filter.as_deref())
+                                    };
                                     if let Some(f) = &mut self.frozen {
-                                        f.1 = rows;
-                                        f.2 = merged.clone();
+                                        if f.2.text.is_empty() {
+                                            f.1 = rows;
+                                            f.2 = job.clone();
+                                        }
                                     }
-                                    ui.add(egui::Label::new(merged).wrap().selectable(true));
+                                    let mut text_ref = job.text.as_str();
+                                    let mut layouter =
+                                        |ui: &egui::Ui, _text: &str, wrap_width: f32| {
+                                            let mut layout_job = job.clone();
+                                            layout_job.wrap.max_width = wrap_width;
+                                            ui.fonts(|f| f.layout_job(layout_job))
+                                        };
+                                    let output = egui::TextEdit::multiline(&mut text_ref)
+                                        .id_salt("rx_text")
+                                        .frame(false)
+                                        .margin(egui::Margin::ZERO)
+                                        .desired_rows(1)
+                                        .desired_width(f32::INFINITY)
+                                        .layouter(&mut layouter)
+                                        .show(ui);
+                                    if let Some(range) = output.cursor_range {
+                                        let picked = range.slice_str(&job.text);
+                                        if !picked.is_empty() {
+                                            self.selected_text = Some(picked.to_owned());
+                                        } else if !secondary_down
+                                            && !secondary_pressed
+                                            && !secondary_clicked
+                                        {
+                                            self.selected_text = None;
+                                        }
+                                    }
                                 });
                             });
                     }
-                    if unfreeze {
+                    if hovered && secondary_clicked {
+                        if let Some(text) = self.selected_text.take() {
+                            ui.ctx().copy_text(text);
+                            *notice = "已复制选中内容".into();
+                        }
                         self.frozen = None;
                         ui.ctx().request_repaint();
+                    } else if escape_pressed || (!hovered && primary_pressed) {
+                        self.frozen = None;
+                        self.selected_text = None;
+                        ui.ctx().request_repaint();
+                    } else if primary_released
+                        && self.selected_text.is_none()
+                        && self.frozen.is_some()
+                    {
+                        self.frozen = None;
+                        ui.ctx().request_repaint();
+                    }
+                    if self.frozen.is_some() {
+                        // 悬浮角标不占据 ScrollArea 上方布局空间，避免冻结/解冻时文本发生跳动。
+                        ui.allocate_new_ui(
+                            egui::UiBuilder::new()
+                                .max_rect(rx_rect)
+                                .layout(egui::Layout::right_to_left(egui::Align::TOP)),
+                            |ui| {
+                                theme::status_pill(
+                                    ui,
+                                    "⏸ 选择中已暂停 · 右键复制 / Esc 恢复",
+                                    p.amber,
+                                    p.amber_bg,
+                                );
+                            },
+                        );
                     }
                 });
             });
@@ -565,6 +604,35 @@ impl SessionTab {
             .show(ui, &mut self.cfg.script, self.id, mgr, notice, p);
         self.transfer.show(ui.ctx(), self.id, state, mgr, notice, p);
         self.cfg != before
+    }
+
+    fn merge_rows(
+        &self,
+        ui: &egui::Ui,
+        rows: std::ops::Range<usize>,
+        filter: Option<&[usize]>,
+    ) -> egui::text::LayoutJob {
+        let mut merged = egui::text::LayoutJob::default();
+        for (n, index) in rows.enumerate() {
+            let index = filter.map_or(index, |h| h[index]);
+            let job = self.receive_row(ui, index);
+            if n > 0 {
+                let fmt = job
+                    .sections
+                    .first()
+                    .map(|s| s.format.clone())
+                    .unwrap_or_default();
+                merged.append("\n", 0.0, fmt);
+            }
+            for s in &job.sections {
+                merged.append(
+                    &job.text[s.byte_range.clone()],
+                    s.leading_space,
+                    s.format.clone(),
+                );
+            }
+        }
+        merged
     }
 
     fn receive_row(&self, ui: &egui::Ui, index: usize) -> egui::text::LayoutJob {
