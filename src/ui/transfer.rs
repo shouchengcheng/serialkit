@@ -1,7 +1,7 @@
 use super::theme::{self, Palette};
 use eframe::egui;
 use serialkit::{
-    protocol::Progress,
+    protocol::{xmodem::BlockSize, Progress},
     session::{Command, SessionId, SessionManager, SessionState},
 };
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub struct TransferDialog {
     open: bool,
     path: Option<PathBuf>,
+    block_size: BlockSize,
     progress: Option<Progress>,
     status: String,
 }
@@ -36,7 +37,7 @@ impl TransferDialog {
         p: Palette,
     ) {
         let running = state == Some(SessionState::Transferring);
-        egui::Window::new("Xmodem-1K 固件上传")
+        egui::Window::new("Xmodem 固件上传")
             .id(egui::Id::new(("xmodem", id)))
             .collapsible(false)
             .default_width(440.0)
@@ -44,7 +45,7 @@ impl TransferDialog {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "请先让设备进入 Xmodem 接收模式。点击开始将向当前串口写入固件。",
+                        "请先让设备进入 Xmodem 接收模式。点击开始将等待设备发送 C 后按所选块大小传输。",
                     )
                     .small()
                     .color(p.text_secondary),
@@ -68,6 +69,18 @@ impl TransferDialog {
                         } else {
                             ui.label(egui::RichText::new("未选择固件文件").color(p.text_secondary));
                         }
+                    });
+                    ui.add_space(6.0);
+                    ui.add_enabled_ui(!running, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("块大小").small().color(p.text_secondary));
+                            theme::segmented(
+                                ui,
+                                p,
+                                &mut self.block_size,
+                                &[(BlockSize::B128, "128 字节"), (BlockSize::B1024, "1024 字节")],
+                            );
+                        });
                     });
                 });
                 if let Some(prog) = self.progress {
@@ -103,6 +116,7 @@ impl TransferDialog {
                                 id,
                                 Command::StartTransfer {
                                     path: self.path.clone().unwrap(),
+                                    block_size: self.block_size,
                                 },
                             ) {
                                 Ok(()) => {

@@ -4,7 +4,10 @@ mod worker;
 
 pub use manager::SessionManager;
 
-use crate::{config::LogConfig, protocol::Progress};
+use crate::{
+    config::LogConfig,
+    protocol::{xmodem::BlockSize, Progress},
+};
 use chrono::{DateTime, Local};
 use script::ScriptStep;
 use std::{path::PathBuf, time::Duration};
@@ -15,7 +18,10 @@ pub struct SessionId(u64);
 #[derive(Debug)]
 pub enum Command {
     Send(Vec<u8>),
-    StartTransfer { path: PathBuf },
+    StartTransfer {
+        path: PathBuf,
+        block_size: BlockSize,
+    },
     CancelTransfer,
     SetLog(Option<LogConfig>),
     SetPeriodic(Option<(Vec<u8>, Duration)>),

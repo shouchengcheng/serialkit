@@ -326,6 +326,7 @@ mod tests {
             id,
             Command::StartTransfer {
                 path: file.path().into(),
+                block_size: crate::protocol::xmodem::BlockSize::B1024,
             },
         )
         .unwrap();

@@ -2,7 +2,10 @@ use super::{script::ScriptStep, Command, SessionEvent, SessionId};
 use crate::{
     config::LogConfig,
     log::{Dir, LogSink},
-    protocol::{xmodem::Xmodem1k, FileTransfer, XferError},
+    protocol::{
+        xmodem::{BlockSize, Xmodem1k},
+        FileTransfer, XferError,
+    },
     transport::Transport,
 };
 use chrono::Local;
@@ -373,9 +376,9 @@ impl Worker {
                         }
                     }
                     Command::StopScript => self.stop_script(),
-                    Command::StartTransfer { path } => {
+                    Command::StartTransfer { path, block_size } => {
                         let started = Instant::now();
-                        self.transfer(t, &path)?;
+                        self.transfer(t, &path, block_size)?;
                         self.restart_periodic_timer();
                         if let Some((clock, _)) = self.script.as_mut().and_then(|s| s.wait.as_mut())
                         {
@@ -403,7 +406,12 @@ impl Worker {
         }
         Ok(())
     }
-    fn transfer(&mut self, t: &mut dyn Transport, path: &Path) -> io::Result<()> {
+    fn transfer(
+        &mut self,
+        t: &mut dyn Transport,
+        path: &Path,
+        block_size: BlockSize,
+    ) -> io::Result<()> {
         let id = self.events.id;
         let mut disconnect = None;
         self.with_log(|log| log.event(&format!("开始传输：{}", path.display()), Local::now()));
@@ -423,7 +431,7 @@ impl Worker {
                     id,
                     progress: crate::protocol::Progress { sent: 0, total },
                 });
-                Xmodem1k
+                Xmodem1k::new(block_size)
                     .send(
                         &mut t,
                         &data,

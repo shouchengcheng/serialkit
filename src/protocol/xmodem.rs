@@ -12,6 +12,29 @@ const ACK: u8 = 6;
 const NAK: u8 = 0x15;
 const CAN: u8 = 0x18;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BlockSize {
+    B128,
+    #[default]
+    B1024,
+}
+
+impl BlockSize {
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::B128 => 128,
+            Self::B1024 => 1024,
+        }
+    }
+
+    fn header(self) -> u8 {
+        match self {
+            Self::B128 => SOH,
+            Self::B1024 => STX,
+        }
+    }
+}
+
 pub fn crc16_xmodem(data: &[u8]) -> u16 {
     let mut crc = 0u16;
     for &byte in data {
@@ -23,8 +46,16 @@ pub fn crc16_xmodem(data: &[u8]) -> u16 {
     crc
 }
 
-#[derive(Default)]
-pub struct Xmodem1k;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Xmodem1k {
+    pub block_size: BlockSize,
+}
+
+impl Xmodem1k {
+    pub fn new(block_size: BlockSize) -> Self {
+        Self { block_size }
+    }
+}
 
 fn check_cancel(t: &mut dyn Transport, cancel: &AtomicBool) -> Result<(), XferError> {
     if cancel.load(Ordering::Relaxed) {
@@ -106,41 +137,27 @@ impl FileTransfer for Xmodem1k {
         // 1. 等待设备发送 'C' 后再开始按包顺序发送
         wait_for_handshake_c(t, cancel)?;
 
-        // 2. 按包顺序发送数据块，NAK 或单包等待超时均无限重试（可随时取消）
+        // 2. 严格按所选块大小（128 或 1024 字节）顺序发送，不回退，不设重试次数上限
+        let size = self.block_size.bytes();
+        let header = self.block_size.header();
         let mut sent = 0;
         let mut block = 1u8;
-        let mut short_only = false;
         let wait = Duration::from_secs(3);
         while sent < data.len() {
-            let mut size = if short_only || data.len() - sent <= 128 {
-                128
-            } else {
-                1024
-            };
-            let mut naks = 0usize;
-            let accepted = loop {
+            let count = size.min(data.len() - sent);
+            let mut frame = Vec::with_capacity(size + 5);
+            frame.extend([header, block, !block]);
+            frame.extend_from_slice(&data[sent..sent + count]);
+            frame.resize(size + 3, 0x1a);
+            frame.extend(crc16_xmodem(&frame[3..]).to_be_bytes());
+            loop {
                 check_cancel(t, cancel)?;
-                let count = size.min(data.len() - sent);
-                let mut frame = Vec::with_capacity(size + 5);
-                frame.extend([if size == 128 { SOH } else { STX }, block, !block]);
-                frame.extend_from_slice(&data[sent..sent + count]);
-                frame.resize(size + 3, 0x1a);
-                frame.extend(crc16_xmodem(&frame[3..]).to_be_bytes());
                 t.write_all(&frame)?;
-                match response(t, cancel, &[ACK, NAK], wait)? {
-                    Some(ACK) => break count,
-                    Some(NAK) if sent == 0 && size == 1024 => {
-                        naks += 1;
-                        // 首包 1K 连续被拒 3 次时自动回退到 128 字节块，继续无限重试。
-                        if naks == 3 {
-                            short_only = true;
-                            size = 128;
-                        }
-                    }
-                    _ => {}
+                if response(t, cancel, &[ACK, NAK], wait)? == Some(ACK) {
+                    break;
                 }
-            };
-            sent += accepted;
+            }
+            sent += count;
             block = block.wrapping_add(1);
             progress(Progress {
                 sent,
@@ -169,10 +186,23 @@ mod tests {
         assert_eq!(crc16_xmodem(b"123456789"), 0x31c3);
     }
     #[test]
-    fn full_transfer() {
-        let mut t = MockTransport::scripted(b"C", [vec![ACK], vec![ACK], vec![NAK], vec![ACK]]);
+    fn full_transfer_1024_keeps_1024_without_fallback() {
+        // 首包连续 4 次 NAK 也不回退 128 字节；尾包不足 1024 字节仍用 STX 1024 字节块填充 0x1A
+        let mut t = MockTransport::scripted(
+            b"C",
+            [
+                vec![NAK],
+                vec![NAK],
+                vec![NAK],
+                vec![NAK],
+                vec![ACK],
+                vec![ACK],
+                vec![NAK],
+                vec![ACK],
+            ],
+        );
         let mut progress = Vec::new();
-        Xmodem1k
+        Xmodem1k::new(BlockSize::B1024)
             .send(
                 &mut t,
                 &[42; 1030],
@@ -182,16 +212,46 @@ mod tests {
             )
             .unwrap();
         let writes = t.capture().writes();
-        assert_eq!(&writes[0][..3], &[STX, 1, 254]);
-        assert_eq!(&writes[1][..3], &[SOH, 2, 253]);
-        assert_eq!(writes[1][9], 0x1a);
-        assert_eq!(writes[2..], [vec![EOT], vec![EOT]]);
+        // 5 次首包（4 NAK + 1 ACK）均为 STX 1024 字节块
+        assert!(writes[..5]
+            .iter()
+            .all(|w| w.len() == 1029 && &w[..3] == &[STX, 1, 254]));
+        // 尾包同样保持 STX 1024 字节块，第 6 字节后填充 0x1A
+        assert_eq!(writes[5].len(), 1029);
+        assert_eq!(&writes[5][..3], &[STX, 2, 253]);
+        assert_eq!(writes[5][9], 0x1a);
+        assert_eq!(writes[6..], [vec![EOT], vec![EOT]]);
         assert_eq!(progress, [1024, 1030]);
+    }
+    #[test]
+    fn full_transfer_128_always_uses_128_byte_blocks() {
+        let mut t = MockTransport::scripted(b"C", [vec![ACK], vec![ACK], vec![ACK], vec![ACK]]);
+        let mut progress = Vec::new();
+        Xmodem1k::new(BlockSize::B128)
+            .send(
+                &mut t,
+                &[7; 300],
+                &AtomicBool::new(false),
+                &mut |p| progress.push(p.sent),
+                &mut || None,
+            )
+            .unwrap();
+        let writes = t.capture().writes();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[0].len(), 133);
+        assert_eq!(&writes[0][..3], &[SOH, 1, 254]);
+        assert_eq!(writes[1].len(), 133);
+        assert_eq!(&writes[1][..3], &[SOH, 2, 253]);
+        assert_eq!(writes[2].len(), 133);
+        assert_eq!(&writes[2][..3], &[SOH, 3, 252]);
+        assert_eq!(writes[2][3 + 44], 0x1a);
+        assert_eq!(writes[3], vec![EOT]);
+        assert_eq!(progress, [128, 256, 300]);
     }
     #[test]
     fn waits_for_c_ignoring_noise_and_nak_before_start() {
         let mut t = MockTransport::scripted(b"boot...\r\n\x15readyC", [vec![ACK], vec![ACK]]);
-        Xmodem1k
+        Xmodem1k::new(BlockSize::B128)
             .send(
                 &mut t,
                 b"hi",
@@ -213,7 +273,7 @@ mod tests {
         replies.push(vec![ACK]);
         replies.push(vec![ACK]);
         let mut t = MockTransport::scripted(b"C", replies);
-        Xmodem1k
+        Xmodem1k::new(BlockSize::B128)
             .send(
                 &mut t,
                 &[1; 128],
@@ -231,7 +291,7 @@ mod tests {
     fn remote_cancel() {
         let mut t = MockTransport::scripted(b"C", [vec![CAN, CAN]]);
         assert!(matches!(
-            Xmodem1k.send(
+            Xmodem1k::default().send(
                 &mut t,
                 b"x",
                 &AtomicBool::new(false),
@@ -245,7 +305,7 @@ mod tests {
     fn local_cancel() {
         let mut t = MockTransport::default();
         assert!(matches!(
-            Xmodem1k.send(
+            Xmodem1k::default().send(
                 &mut t,
                 b"x",
                 &AtomicBool::new(true),
@@ -261,7 +321,7 @@ mod tests {
         let mut t =
             MockTransport::scripted(b"C", [vec![ACK], vec![], vec![], vec![ACK], vec![ACK]]);
         let mut sends = [b"one".to_vec(), b"two".to_vec()].into_iter();
-        Xmodem1k
+        Xmodem1k::new(BlockSize::B1024)
             .send(
                 &mut t,
                 &[5; 1030],
@@ -273,6 +333,6 @@ mod tests {
         let writes = t.capture().writes();
         assert_eq!(writes[0][0], STX);
         assert_eq!(writes[1..3], [b"one", b"two"]);
-        assert_eq!(writes[3][0], SOH);
+        assert_eq!(writes[3][0], STX);
     }
 }
