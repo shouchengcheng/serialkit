@@ -19,6 +19,9 @@ impl TransferDialog {
     }
     pub fn progress(&mut self, progress: Progress) {
         self.progress = Some(progress);
+        if progress.sent > 0 {
+            self.status = "传输中…".into();
+        }
     }
     pub fn finish(&mut self, status: String) {
         self.status = status;
@@ -104,7 +107,7 @@ impl TransferDialog {
                             ) {
                                 Ok(()) => {
                                     self.progress = None;
-                                    self.status = "等待设备握手…".into();
+                                    self.status = "等待设备发送 C 握手…".into();
                                 }
                                 Err(e) => *notice = e.to_string(),
                             }

@@ -11,7 +11,6 @@ const EOT: u8 = 4;
 const ACK: u8 = 6;
 const NAK: u8 = 0x15;
 const CAN: u8 = 0x18;
-const RETRIES: usize = 10;
 
 pub fn crc16_xmodem(data: &[u8]) -> u16 {
     let mut crc = 0u16;
@@ -33,6 +32,39 @@ fn check_cancel(t: &mut dyn Transport, cancel: &AtomicBool) -> Result<(), XferEr
         return Err(XferError::Cancelled);
     }
     Ok(())
+}
+
+fn drain_injections(
+    t: &mut dyn Transport,
+    cancel: &AtomicBool,
+    inject: &mut dyn FnMut() -> Option<Vec<u8>>,
+) -> Result<(), XferError> {
+    loop {
+        check_cancel(t, cancel)?;
+        let Some(bytes) = inject() else {
+            return Ok(());
+        };
+        t.write_all(&bytes)?;
+    }
+}
+
+/// 持续等待设备发送 `'C'`（Xmodem-CRC 握手信号），期间允许用户取消。
+fn wait_for_handshake_c(t: &mut dyn Transport, cancel: &AtomicBool) -> Result<(), XferError> {
+    let mut previous_can = false;
+    loop {
+        check_cancel(t, cancel)?;
+        let mut byte = [0];
+        if t.read(&mut byte)? == 0 {
+            continue;
+        }
+        if byte[0] == CAN && previous_can {
+            return Err(XferError::RemoteCancelled);
+        }
+        previous_can = byte[0] == CAN;
+        if byte[0] == b'C' {
+            return Ok(());
+        }
+    }
 }
 
 fn response(
@@ -71,12 +103,13 @@ impl FileTransfer for Xmodem1k {
         inject: &mut dyn FnMut() -> Option<Vec<u8>>,
     ) -> Result<(), XferError> {
         t.set_timeout(Duration::from_millis(10))?;
-        let crc = response(t, cancel, b"C\x15", Duration::from_secs(30))?
-            .ok_or(XferError::Timeout)?
-            == b'C';
+        // 1. 等待设备发送 'C' 后再开始按包顺序发送
+        wait_for_handshake_c(t, cancel)?;
+
+        // 2. 按包顺序发送数据块，NAK 或单包等待超时均无限重试（可随时取消）
         let mut sent = 0;
         let mut block = 1u8;
-        let mut short_only = !crc;
+        let mut short_only = false;
         let wait = Duration::from_secs(3);
         while sent < data.len() {
             let mut size = if short_only || data.len() - sent <= 128 {
@@ -84,29 +117,21 @@ impl FileTransfer for Xmodem1k {
             } else {
                 1024
             };
-            let mut accepted = None;
-            let mut naks = 0;
-            for _ in 0..=RETRIES {
+            let mut naks = 0usize;
+            let accepted = loop {
                 check_cancel(t, cancel)?;
                 let count = size.min(data.len() - sent);
                 let mut frame = Vec::with_capacity(size + 5);
                 frame.extend([if size == 128 { SOH } else { STX }, block, !block]);
                 frame.extend_from_slice(&data[sent..sent + count]);
                 frame.resize(size + 3, 0x1a);
-                if crc {
-                    frame.extend(crc16_xmodem(&frame[3..]).to_be_bytes());
-                } else {
-                    frame.push(frame[3..].iter().fold(0u8, |sum, &b| sum.wrapping_add(b)));
-                }
+                frame.extend(crc16_xmodem(&frame[3..]).to_be_bytes());
                 t.write_all(&frame)?;
                 match response(t, cancel, &[ACK, NAK], wait)? {
-                    Some(ACK) => {
-                        accepted = Some(count);
-                        break;
-                    }
+                    Some(ACK) => break count,
                     Some(NAK) if sent == 0 && size == 1024 => {
                         naks += 1;
-                        // Repeated rejection of the first 1K block can indicate a 128-byte-only receiver.
+                        // 首包 1K 连续被拒 3 次时自动回退到 128 字节块，继续无限重试。
                         if naks == 3 {
                             short_only = true;
                             size = 128;
@@ -114,29 +139,24 @@ impl FileTransfer for Xmodem1k {
                     }
                     _ => {}
                 }
-            }
-            sent += accepted.ok_or(XferError::TooManyRetries)?;
+            };
+            sent += accepted;
             block = block.wrapping_add(1);
             progress(Progress {
                 sent,
                 total: data.len(),
             });
-            loop {
-                check_cancel(t, cancel)?;
-                let Some(bytes) = inject() else {
-                    break;
-                };
-                t.write_all(&bytes)?;
-            }
+            drain_injections(t, cancel, inject)?;
         }
-        for _ in 0..=RETRIES {
+
+        // 3. 发送 EOT 结束传输，同样不设重试次数上限
+        loop {
             check_cancel(t, cancel)?;
             t.write_all(&[EOT])?;
             if response(t, cancel, &[ACK, NAK], wait)? == Some(ACK) {
                 return Ok(());
             }
         }
-        Err(XferError::TooManyRetries)
     }
 }
 
@@ -169,23 +189,8 @@ mod tests {
         assert_eq!(progress, [1024, 1030]);
     }
     #[test]
-    fn nak_retransmits() {
-        let mut t = MockTransport::scripted(b"C", [vec![NAK], vec![ACK], vec![ACK]]);
-        Xmodem1k
-            .send(
-                &mut t,
-                &[1; 1024],
-                &AtomicBool::new(false),
-                &mut |_| {},
-                &mut || None,
-            )
-            .unwrap();
-        let writes = t.capture().writes();
-        assert_eq!(writes[0], writes[1]);
-    }
-    #[test]
-    fn checksum_mode() {
-        let mut t = MockTransport::scripted(&[NAK], [vec![ACK], vec![ACK]]);
+    fn waits_for_c_ignoring_noise_and_nak_before_start() {
+        let mut t = MockTransport::scripted(b"boot...\r\n\x15readyC", [vec![ACK], vec![ACK]]);
         Xmodem1k
             .send(
                 &mut t,
@@ -196,11 +201,31 @@ mod tests {
             )
             .unwrap();
         let frame = &t.capture().writes()[0];
-        assert_eq!(frame.len(), 132);
-        assert_eq!(
-            frame[131],
-            (u16::from(b'h') + u16::from(b'i') + 126 * 26) as u8
-        );
+        assert_eq!(frame.len(), 133);
+        assert_eq!(&frame[..3], &[SOH, 1, 254]);
+        let expected_crc = crc16_xmodem(&frame[3..131]).to_be_bytes();
+        assert_eq!(&frame[131..133], &expected_crc);
+    }
+    #[test]
+    fn nak_retransmits_without_retry_limit() {
+        // 连续 15 次 NAK（超过原 10 次限制）后收到 ACK，仍应成功完成
+        let mut replies = vec![vec![NAK]; 15];
+        replies.push(vec![ACK]);
+        replies.push(vec![ACK]);
+        let mut t = MockTransport::scripted(b"C", replies);
+        Xmodem1k
+            .send(
+                &mut t,
+                &[1; 128],
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut || None,
+            )
+            .unwrap();
+        let writes = t.capture().writes();
+        assert_eq!(writes.len(), 17);
+        assert!(writes[..16].iter().all(|w| w == &writes[0]));
+        assert_eq!(writes[16], vec![EOT]);
     }
     #[test]
     fn remote_cancel() {
