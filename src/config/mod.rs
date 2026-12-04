@@ -42,11 +42,10 @@ impl Default for PortConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogConfig {
+    /// 日志目录；保留 TOML 键名 `path` 以兼容旧配置。
     pub path: PathBuf,
     #[serde(default = "default_log_tx")]
     pub log_tx: bool,
-    #[serde(default)]
-    pub max_size_mb: Option<u32>,
 }
 fn default_log_tx() -> bool {
     true
@@ -56,7 +55,6 @@ impl Default for LogConfig {
         Self {
             path: PathBuf::new(),
             log_tx: true,
-            max_size_mb: None,
         }
     }
 }
@@ -195,10 +193,13 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_session_defaults() {
-        let cfg: SessionConfig = toml::from_str("[log]\npath = 'old.log'").unwrap();
+        let cfg: SessionConfig =
+            toml::from_str("[log]\npath = 'old.log'\nmax_size_mb = 5").unwrap();
         assert!(cfg.auto_reconnect);
         assert!(cfg.script.is_empty());
-        assert_eq!(cfg.log.unwrap().max_size_mb, None);
+        let log = cfg.log.unwrap();
+        assert_eq!(log.path, Path::new("old.log"));
+        assert!(log.log_tx);
     }
     #[test]
     fn config_round_trip() {
@@ -212,9 +213,8 @@ mod tests {
                     ..PortConfig::default()
                 },
                 log: Some(LogConfig {
-                    path: "device.log".into(),
+                    path: "logs/device".into(),
                     log_tx: false,
-                    max_size_mb: Some(2),
                 }),
                 auto_reconnect: false,
                 script: "hello\ndelay 500".into(),
@@ -229,5 +229,6 @@ mod tests {
         };
         cfg.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path).unwrap(), cfg);
+        assert!(!fs::read_to_string(path).unwrap().contains("max_size_mb"));
     }
 }

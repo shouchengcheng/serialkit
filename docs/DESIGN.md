@@ -5,7 +5,7 @@
 | # | 需求 | 结论 | 说明 / 需要补充的约定 |
 |---|---|---|---|
 | R1 | 多串口同时打开、参数各自独立 | 合理，必须做 | 每个串口一个“会话”，各自一个 I/O 线程，各自的配置，互不共享状态。同一个物理口不能被两个会话同时打开（操作系统会拒绝），UI 要把错误提示出来 |
-| R2 | 每个串口独立日志、带时间戳、路径各自选、追加写 | 合理 | 时间戳“按条”的粒度要约定：串口是字节流，没有“条”。做法：按换行切分（`\n`）；超过 **N ms 空闲**（默认 50 ms）也切一条，这样没有换行的 HEX 数据也有时间戳。文件格式：`[2026-11-30 14:56:01.123] <接收内容>`，只记录接收数据（不记 TX，不加 `RX:` 标签），传输开始/结束等事件记为 `EVENT:` 行 |
+| R2 | 每个串口独立日志、带时间戳、各自选文件夹、自动命名和追加写 | 合理 | 按换行（`\n`）或 50 ms 空闲切行。文件格式：`[2026-11-30 14:56:01.123] <接收内容>`，只记录接收数据（不记 TX，不加 `RX:` 标签），传输开始/结束等事件记为 `EVENT:` 行。跨本地日期时换文件，规则见 R10（日志） |
 | R3 | Xmodem 固件上传 | 合理 | 方向：**PC 下发到设备**，PC 是发送方，设备（bootloader）是接收方。只实现发送方，不做 PC 接收。上传窗口可选择块大小（`128 字节` SOH / `1024 字节` STX，默认 1024），全程严格按所选块大小发送（不做自动回退，末块不足以 0x1A 填满，CRC16 校验）。流程：点击开始后持续等待设备发 `C` 握手，收到 `C` 后按包顺序发送，发完后发 EOT；等待 `C` 与传输期间的包/EOT 重试均不设次数上限，当前包连续收到 3 次 NAK 时自动尝试回退重发前一个序号的包，弹窗实时展示每一步详细流程日志，直到收到 ACK、用户取消、对端 CAN 或串口断开。传输期间这个会话的终端暂停显示，接收线程交给协议使用，其它串口不受影响，并显示进度 |
 | R4 | 自定义快捷按钮绑定命令 | 合理 | 需要约定“对应串口”：按钮发送到**当前活动的会话**（默认），也可以在按钮里写死目标串口。命令支持文本（可选追加 `\r\n`）和 HEX 两种格式。按钮配置存 TOML，重启后还在 |
 | R5 | 文本/HEX 切换、实时显示、清屏 | 合理，基础功能 | 显示缓冲有上限（默认 2 MB 环形），超出丢弃最旧的数据，日志文件不受影响 |
@@ -15,7 +15,7 @@
 **R6（新增）传输期间允许用快捷按钮下发命令**：
 - 发往**其它串口**的命令：不受影响，照常发送（每个会话有自己的线程）。
 - 发往**正在传输的串口**的命令：Xmodem 是严格的“发一块→等 ACK”应答协议，任意时刻插入字节都会被 bootloader 当成坏包。所以命令不会立刻写出，而是先放进这个会话的待发队列，等**收到某块的 ACK 之后、发下一块之前**写出（这是协议里唯一的空档）。命令写出后照常发下一块；如果设备因此回 NAK，就按正常重传处理，不算失败。
-- 风险：有的 bootloader 会把这些额外字节当成下一块的开头，导致多次 NAK 甚至 CAN。Xmodem 上传弹窗打开、传输进行中时，点击快捷按钮会直接把命令交给 worker，在块间插入下发，不再弹确认框；状态栏提示“已在传输块间插入快捷命令”，日志里记 `TX(传输中)`。
+- 风险：有的 bootloader 会把这些额外字节当成下一块的开头，导致多次 NAK 甚至 CAN。Xmodem 上传弹窗打开、传输进行中时，点击快捷按钮会直接把命令交给 worker，在块间插入下发，不再弹确认框；状态栏提示“已在传输块间插入快捷命令”，日志不记录这些 TX 数据。
 - 传输期间设备对命令的回复会被协议读走，不会显示；如果要看回复，等传输结束再发。
 
 **R7（新增）接收区搜索栏**：接收区上方一行搜索栏，下拉选择「匹配」（普通子串）或「正则」（`regex` crate，仅启用 `std,unicode-perl,unicode-case` 以控制体积）。只在显示缓冲（有上限的 RxBuffer）内搜索，不影响日志；正则语法错误时在搜索栏提示，不报错弹窗。实现位于 `ui/session_tab.rs`。
@@ -27,6 +27,8 @@
 **R9（新增）UI 界面布局优化**：会话面板改用嵌套 `TopBottomPanel::top/bottom(...).show_inside` 与 `CentralPanel::default().show_inside` 自动分配高度，消除硬编码高度导致的发送栏裁切或底部留白；顶部收拢为连接主栏、可折叠「参数与日志」分组、合并后的显示/搜索工具栏；支持标签栏右侧切换快捷栏显隐，底部状态栏展示当前会话摘要与可清除通知，统一各弹窗表单宽度与空态提示。计划见 `docs/plans/2026-12-01-ui-layout-optimization.md`。
 
 **R10（新增）Apple Design 风格 UI 重构**：引入 `ui/theme.rs` 实现浅色/深色自适应分层材质（默认启动为浅色主题；含窗口栏、侧边栏、圆角卡片、高对比终端画布）与系统语义色；标签栏支持浅/深色即时切换与胶囊高亮；`文本/HEX`、`匹配/正则`、发送格式改用分段控件；默认收起高级参数卡片以突出高频连接与终端主路径，选择冻结提示升级为着色胶囊条。计划见 `docs/plans/2026-12-03-apple-design-ui.md`。
+
+**R10（日志）日志文件夹与自动命名**：用户只选文件夹，目录不存在时自动创建。文件名为 `串口-YYYYMMDD-HHMMSS.log`，时间取本地时间；串口名只取路径末段，非法字符和空白替换为 `_`，空名称用 `serial`。同名追加；跨日先结束并刷新旧文件，再用新日期首条记录的时间命名新文件。不再按大小滚动或维护归档。`LogConfig.path` 保留 TOML 键名但改为目录；旧 `max_size_mb` 忽略，旧文件路径需手动改为目录。计划见 `docs/plans/2026-12-04-log-folder-naming.md`。
 
 ## 2. 实施难度评估
 
@@ -55,7 +57,7 @@
 │  session/   SessionManager → Session(worker 线程)           │
 │  transport/ trait Transport  ← SerialTransport / MockTransport │
 │  protocol/  trait FileTransfer ← Xmodem1k                   │
-│  log/       LogSink（时间戳切分 + 追加写）                    │
+│  log/       LogSink（时间戳切分 + 自动命名 + 跨日换文件）      │
 │  view/      RxBuffer（环形）+ 文本/HEX 格式化                │
 │  config/    AppConfig / PortConfig / QuickButton（TOML）     │
 └───────────────────────────────────────────────────────────┘
@@ -79,7 +81,7 @@ src/
   session/mod.rs          SessionId, Command, SessionEvent, SessionState
   session/worker.rs       每个会话的 I/O 线程主循环
   session/manager.rs      SessionManager：创建/关闭/路由命令
-  log/mod.rs              LogSink：行切分器 + 追加写文件
+  log/mod.rs              LogSink：行切分、自动命名及跨日换文件
   protocol/mod.rs         trait FileTransfer, Progress
   protocol/xmodem.rs      Xmodem-1K 发送状态机 + CRC16
   view/mod.rs             RxBuffer（有上限）, DisplayMode{Text,Hex}, 格式化
@@ -115,7 +117,7 @@ pub trait FileTransfer {
 // log
 pub struct LogSink { /* BufWriter<File>, 行缓冲, 上次收到数据的时间 */ }
 impl LogSink {
-    pub fn open(cfg: &LogConfig) -> io::Result<Self>;       // OpenOptions::append
+    pub fn open(cfg: &LogConfig, port_name: &str) -> io::Result<Self>; // 自动命名、同名追加
     pub fn feed(&mut self, dir: Dir, data: &[u8], now: DateTime<Local>);
     pub fn tick(&mut self, now: DateTime<Local>);            // 空闲切行 + 定时 flush
 }
@@ -144,7 +146,7 @@ impl LogSink {
 
 ## 5. 验证计划
 
-- 单元测试：CRC16 已知向量；Xmodem 状态机用 MockTransport 模拟 `C`/ACK/NAK/CAN；LogSink 换行切分与空闲切分；HEX 解析；RxBuffer 上限；配置 TOML 往返。
+- 单元测试：CRC16 已知向量；Xmodem 状态机用 MockTransport 模拟 `C`/ACK/NAK/CAN；LogSink 换行切分、空闲切分、文件命名、追加及跨日换文件；HEX 解析；RxBuffer 上限；配置 TOML 往返。
 - 集成：MockTransport 回环会话的收发。
 - 手工：在虚拟串口对（com0com / socat）上，两个会话对发 + 用 `lrzsz`/`rx` 接收验证 Xmodem。
 

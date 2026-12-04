@@ -237,19 +237,16 @@ impl SessionTab {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(!transferring, |ui| {
-                                if ui.button("选择日志文件…").clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_file_name("serialkit.log")
-                                        .save_file()
-                                    {
+                                if ui.button("选择日志文件夹…").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                         self.log.path = path;
                                     }
                                 }
                                 let mut path_text = self.log.path.display().to_string();
-                                let path_width = (ui.available_width() - 280.0).clamp(160.0, 440.0);
+                                let path_width = (ui.available_width() - 90.0).clamp(160.0, 440.0);
                                 let path_edit = ui.add(
                                     egui::TextEdit::singleline(&mut path_text)
-                                        .hint_text("日志文件路径，目录不存在会自动创建")
+                                        .hint_text("日志文件夹，文件名自动生成：串口-日期-时间.log")
                                         .desired_width(path_width),
                                 );
                                 if path_edit.changed() {
@@ -264,18 +261,6 @@ impl SessionTab {
                                     )
                                     .changed();
 
-                                let mut mb = self.log.max_size_mb.unwrap_or(0);
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut mb)
-                                            .range(0..=u32::MAX)
-                                            .prefix("滚动 MB "),
-                                    )
-                                    .on_hover_text("0 表示不滚动；最多保留 5 份归档")
-                                    .changed()
-                                {
-                                    self.log.max_size_mb = (mb > 0).then_some(mb);
-                                }
                                 if toggled
                                     || (enabled
                                         && !editing_path

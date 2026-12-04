@@ -97,6 +97,7 @@ struct Worker {
     commands: mpsc::Receiver<Command>,
     flags: Arc<Flags>,
     events: Emitter,
+    port_name: String,
     log: Option<LogSink>,
     deferred: VecDeque<Command>,
     periodic: Option<Periodic>,
@@ -115,6 +116,7 @@ struct Script {
 }
 pub(super) fn run(
     mut open: impl FnMut() -> io::Result<Box<dyn Transport>>,
+    port_name: String,
     auto_reconnect: bool,
     commands: mpsc::Receiver<Command>,
     flags: Arc<Flags>,
@@ -124,6 +126,7 @@ pub(super) fn run(
         commands,
         flags,
         events,
+        port_name,
         log: None,
         deferred: VecDeque::new(),
         periodic: None,
@@ -231,7 +234,7 @@ impl Worker {
     }
     fn set_log(&mut self, cfg: Option<LogConfig>) {
         self.with_log(|log| log.finish(Local::now()));
-        self.log = cfg.and_then(|cfg| match LogSink::open(&cfg) {
+        self.log = cfg.and_then(|cfg| match LogSink::open(&cfg, &self.port_name) {
             Ok(log) => Some(log),
             Err(e) => {
                 self.events.error(format!("无法打开日志：{e}"));

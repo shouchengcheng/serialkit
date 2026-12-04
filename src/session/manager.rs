@@ -104,9 +104,19 @@ impl SessionManager {
             self.wake.clone(),
         );
         let worker_flags = flags.clone();
+        let port_name = port.clone();
         let thread = thread::Builder::new()
             .name(format!("serialkit-{}", id.0))
-            .spawn(move || worker::run(open, auto_reconnect, commands, worker_flags, events))?;
+            .spawn(move || {
+                worker::run(
+                    open,
+                    port_name,
+                    auto_reconnect,
+                    commands,
+                    worker_flags,
+                    events,
+                )
+            })?;
         self.sessions.insert(
             id,
             Handle {
@@ -274,11 +284,10 @@ mod tests {
             })
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("serial.log");
         mgr.route(
             id,
             Command::SetLog(Some(crate::config::LogConfig {
-                path: path.clone(),
+                path: dir.path().into(),
                 ..Default::default()
             })),
         )
@@ -298,7 +307,14 @@ mod tests {
         );
         mgr.close(id).unwrap();
         until(&mut mgr, |e| matches!(e, SessionEvent::Closed { .. }));
-        let log = std::fs::read_to_string(path).unwrap();
+        let mut log = String::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_str().unwrap();
+            assert!(name.starts_with("retry-") && name.ends_with(".log"));
+            log.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+        }
         assert!(
             log.contains("EVENT: 串口断开")
                 && log.contains("EVENT: 已重连")
