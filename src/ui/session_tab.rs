@@ -124,6 +124,8 @@ impl SessionTab {
                                 .add(theme::accent_button("打开串口", p.green_fill))
                                 .clicked()
                             {
+                                self.cfg.log = (!self.log.path.as_os_str().is_empty())
+                                    .then(|| self.log.clone());
                                 match mgr
                                     .open_serial(self.cfg.port.clone(), self.cfg.auto_reconnect)
                                 {
@@ -237,36 +239,38 @@ impl SessionTab {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.add_enabled_ui(!transferring, |ui| {
+                                let mut commit = false;
                                 if ui.button("选择日志文件夹…").clicked() {
                                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                         self.log.path = path;
+                                        commit = true;
                                     }
                                 }
                                 let mut path_text = self.log.path.display().to_string();
-                                let path_width = (ui.available_width() - 90.0).clamp(160.0, 440.0);
+                                let path_width = (ui.available_width() - 40.0).clamp(180.0, 480.0);
                                 let path_edit = ui.add(
                                     egui::TextEdit::singleline(&mut path_text)
-                                        .hint_text("日志文件夹，文件名自动生成：串口-日期-时间.log")
+                                        .hint_text(
+                                            "输入或选择日志目录，自动按 串口-日期-时间.log 保存（留空不记录）",
+                                        )
                                         .desired_width(path_width),
                                 );
                                 if path_edit.changed() {
                                     self.log.path = path_text.trim().into();
                                 }
-                                let editing_path = path_edit.has_focus();
-                                let mut enabled = self.cfg.log.is_some();
-                                let toggled = ui
-                                    .add_enabled(
-                                        enabled || !self.log.path.as_os_str().is_empty(),
-                                        egui::Checkbox::new(&mut enabled, "启用日志"),
-                                    )
-                                    .changed();
-
-                                if toggled
-                                    || (enabled
-                                        && !editing_path
-                                        && self.cfg.log.as_ref() != Some(&self.log))
+                                if !self.log.path.as_os_str().is_empty()
+                                    && ui.small_button("✖").on_hover_text("清空路径并停止记录").clicked()
                                 {
-                                    self.cfg.log = enabled.then(|| self.log.clone());
+                                    self.log.path.clear();
+                                    commit = true;
+                                }
+                                let enter = path_edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let editing_path = path_edit.has_focus();
+                                let desired = (!self.log.path.as_os_str().is_empty())
+                                    .then(|| self.log.clone());
+                                if (commit || enter || !editing_path) && self.cfg.log != desired {
+                                    self.cfg.log = desired;
                                     if let Some(id) = self.id {
                                         report(
                                             mgr.route(id, Command::SetLog(self.cfg.log.clone())),
