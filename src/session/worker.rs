@@ -167,11 +167,7 @@ pub(super) fn run(
         if w.flags.close.load(Ordering::Relaxed) {
             break;
         }
-        if !is_disconnect(&e) {
-            w.events.error(e.to_string());
-            break;
-        }
-        w.with_log(|log| log.event("串口断开", Local::now()));
+        w.with_log(|log| log.event(&format!("串口断开：{e}"), Local::now()));
         w.stop_script();
         if !auto_reconnect {
             w.events.error(format!("串口断开：{e}"));
@@ -201,11 +197,15 @@ fn is_disconnect(e: &io::Error) -> bool {
             | UnexpectedEof
             | NotFound
             | NotADirectory
+            | PermissionDenied
     ) || if cfg!(windows) {
-        // Invalid handle, device/driver failure, aborted I/O, vanished USB device.
+        // Access denied (usbser/CH340 reset), invalid handle, device/driver failure,
+        // semaphore timeout, no such device, aborted I/O, vanished USB device.
         matches!(
             e.raw_os_error(),
-            Some(6 | 21 | 31 | 55 | 995 | 1117 | 1167 | 1617)
+            Some(
+                5 | 6 | 21 | 22 | 23 | 31 | 55 | 121 | 433 | 995 | 1117 | 1167 | 1232 | 1617 | 4319
+            )
         )
     } else {
         // EIO, ENXIO, ENODEV: unplugged tty/USB serial device.
