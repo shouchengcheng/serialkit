@@ -255,7 +255,7 @@ impl SessionTab {
                                 let path_edit = ui.add(
                                     egui::TextEdit::singleline(&mut path_text)
                                         .hint_text(
-                                            "输入或选择日志目录，自动按 串口-日期-时间.log 保存（留空不记录）",
+                                            "输入或选择日志目录，自动按 串口-YYYYMMDD.log 保存（留空不记录）",
                                         )
                                         .desired_width(path_width),
                                 );

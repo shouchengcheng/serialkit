@@ -35,7 +35,7 @@ fn sanitize_port(port_name: &str) -> String {
 }
 
 fn open_file(dir: &Path, port: &str, now: DateTime<Local>) -> io::Result<BufWriter<File>> {
-    let stamp = now.format("%Y%m%d-%H%M%S");
+    let stamp = now.format("%Y%m%d");
     let file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -206,10 +206,7 @@ mod tests {
             ("", "serial"),
         ] {
             let _log = LogSink::open_at(&cfg, port, at(4)).unwrap();
-            assert!(cfg
-                .path
-                .join(format!("{expected}-20261204-191000.log"))
-                .is_file());
+            assert!(cfg.path.join(format!("{expected}-20261204.log")).is_file());
         }
     }
 
@@ -221,7 +218,8 @@ mod tests {
             ..Default::default()
         };
         let now = at(4);
-        let path = cfg.path.join("COM3-20261204-191000.log");
+        let later_same_day = Local.with_ymd_and_hms(2026, 12, 4, 21, 30, 5).unwrap();
+        let path = cfg.path.join("COM3-20261204.log");
         let mut log = LogSink::open_at(&cfg, "COM3", now).unwrap();
         log.feed(Dir::Rx, b"one\r\ntwo", now).unwrap();
         log.tick_at(now, Instant::now() + Duration::from_secs(1))
@@ -231,13 +229,15 @@ mod tests {
         log.feed(Dir::TransferTx, b"ping\n", now).unwrap();
         log.event("结束传输", now).unwrap();
         drop(log);
-        let mut log = LogSink::open_at(&cfg, "COM3", now).unwrap();
-        log.feed(Dir::Tx, b"hidden\n", now).unwrap();
-        log.feed(Dir::Rx, b"last", now).unwrap();
-        log.finish(now).unwrap();
+        let mut log = LogSink::open_at(&cfg, "COM3", later_same_day).unwrap();
+        log.feed(Dir::Tx, b"hidden\n", later_same_day).unwrap();
+        log.feed(Dir::Rx, b"last", later_same_day).unwrap();
+        log.finish(later_same_day).unwrap();
         assert_eq!(
             fs::read_to_string(path).unwrap(),
-            format!("{initial}[2026-12-04 19:10:00.000] EVENT: 结束传输\n[2026-12-04 19:10:00.000] last\n")
+            format!(
+                "{initial}[2026-12-04 19:10:00.000] EVENT: 结束传输\n[2026-12-04 21:30:05.000] last\n"
+            )
         );
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
@@ -257,12 +257,12 @@ mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         log.feed(Dir::Rx, b"new line\n", new).unwrap();
         assert_eq!(
-            fs::read_to_string(cfg.path.join("COM3-20261204-191000.log")).unwrap(),
+            fs::read_to_string(cfg.path.join("COM3-20261204.log")).unwrap(),
             "[2026-12-04 19:10:00.000] old line\n[2026-12-04 19:10:00.000] unfinished\n"
         );
         log.event("重连", new).unwrap();
         assert_eq!(
-            fs::read_to_string(cfg.path.join("COM3-20261205-191000.log")).unwrap(),
+            fs::read_to_string(cfg.path.join("COM3-20261205.log")).unwrap(),
             "[2026-12-05 19:10:00.000] new line\n[2026-12-05 19:10:00.000] EVENT: 重连\n"
         );
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
@@ -282,7 +282,7 @@ mod tests {
             .unwrap();
         log.finish(now).unwrap();
         assert_eq!(
-            fs::read_to_string(cfg.path.join("COM3-20261204-191000.log")).unwrap(),
+            fs::read_to_string(cfg.path.join("COM3-20261204.log")).unwrap(),
             "[2026-12-04 19:10:00.000] message\n"
         );
     }
@@ -300,7 +300,7 @@ mod tests {
             .unwrap();
         log.finish(now).unwrap();
         assert_eq!(
-            fs::read_to_string(cfg.path.join("COM3-20261204-191000.log")).unwrap(),
+            fs::read_to_string(cfg.path.join("COM3-20261204.log")).unwrap(),
             "[2026-12-04 19:10:00.000] first\n[2026-12-04 19:10:00.000] second\n"
         );
     }
