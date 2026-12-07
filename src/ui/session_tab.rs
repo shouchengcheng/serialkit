@@ -18,6 +18,7 @@ pub struct SessionTab {
     pub(super) script: super::script::ScriptDialog,
     log: LogConfig,
     pub logging: bool,
+    log_paused: bool,
     mode: DisplayMode,
     autoscroll: bool,
     timestamps: bool,
@@ -43,6 +44,7 @@ impl SessionTab {
             transfer: Default::default(),
             script: Default::default(),
             logging: false,
+            log_paused: false,
             mode: DisplayMode::Text,
             autoscroll: true,
             timestamps: false,
@@ -124,8 +126,9 @@ impl SessionTab {
                                 .add(theme::accent_button("打开串口", p.green_fill))
                                 .clicked()
                             {
-                                self.cfg.log = (!self.log.path.as_os_str().is_empty())
-                                    .then(|| self.log.clone());
+                                self.cfg.log = (!self.log_paused
+                                    && !self.log.path.as_os_str().is_empty())
+                                .then(|| self.log.clone());
                                 match mgr
                                     .open_serial(self.cfg.port.clone(), self.cfg.auto_reconnect)
                                 {
@@ -243,11 +246,12 @@ impl SessionTab {
                                 if ui.button("选择日志文件夹…").clicked() {
                                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                                         self.log.path = path;
+                                        self.log_paused = false;
                                         commit = true;
                                     }
                                 }
                                 let mut path_text = self.log.path.display().to_string();
-                                let path_width = (ui.available_width() - 40.0).clamp(180.0, 480.0);
+                                let path_width = (ui.available_width() - 125.0).clamp(160.0, 440.0);
                                 let path_edit = ui.add(
                                     egui::TextEdit::singleline(&mut path_text)
                                         .hint_text(
@@ -257,17 +261,33 @@ impl SessionTab {
                                 );
                                 if path_edit.changed() {
                                     self.log.path = path_text.trim().into();
+                                    self.log_paused = false;
                                 }
-                                if !self.log.path.as_os_str().is_empty()
-                                    && ui.small_button("✖").on_hover_text("清空路径并停止记录").clicked()
+                                let has_path = !self.log.path.as_os_str().is_empty();
+                                if has_path
+                                    && ui
+                                        .small_button("✖")
+                                        .on_hover_text("清空路径并停止记录")
+                                        .clicked()
                                 {
                                     self.log.path.clear();
+                                    self.log_paused = false;
+                                    commit = true;
+                                }
+                                let is_enabled = self.cfg.log.is_some();
+                                let toggle_btn = if is_enabled {
+                                    theme::accent_button("暂停记录", p.amber)
+                                } else {
+                                    theme::accent_button("开始记录", p.green_fill)
+                                };
+                                if ui.add_enabled(has_path, toggle_btn).clicked() {
+                                    self.log_paused = is_enabled;
                                     commit = true;
                                 }
                                 let enter = path_edit.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 let editing_path = path_edit.has_focus();
-                                let desired = (!self.log.path.as_os_str().is_empty())
+                                let desired = (!self.log_paused && has_path)
                                     .then(|| self.log.clone());
                                 if (commit || enter || !editing_path) && self.cfg.log != desired {
                                     self.cfg.log = desired;
