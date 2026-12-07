@@ -89,6 +89,10 @@ impl LogSink {
     }
 
     fn end(&mut self, now: DateTime<Local>, explicit: bool) -> io::Result<()> {
+        if !self.streaming && self.bytes.is_empty() {
+            self.last_rx = None;
+            return Ok(());
+        }
         if explicit || self.last_rx.is_some() {
             if !self.streaming {
                 // Keep an unfinished line on the date its bytes arrived.
@@ -101,8 +105,7 @@ impl LogSink {
                 });
                 self.prefix(ts)?;
             }
-            self.writer
-                .write_all(self.bytes.strip_suffix(b"\r").unwrap_or(&self.bytes))?;
+            self.writer.write_all(&self.bytes)?;
             self.writer.write_all(b"\n")?;
             self.bytes.clear();
             self.last_rx = None;
@@ -122,6 +125,10 @@ impl LogSink {
             let Some((_, byte)) = self.ansi.feed(byte) else {
                 continue;
             };
+            if byte == b'\r' {
+                // 丢弃所有 \r（如 \n\r 换行格式下的行首 \r），避免时间戳后出现裸 \r 导致编辑器将正文折到下一行。
+                continue;
+            }
             if byte == b'\n' {
                 self.end(now, true)?;
             } else {
@@ -277,6 +284,24 @@ mod tests {
         assert_eq!(
             fs::read_to_string(cfg.path.join("COM3-20261204-191000.log")).unwrap(),
             "[2026-12-04 19:10:00.000] message\n"
+        );
+    }
+
+    #[test]
+    fn strips_cr_and_skips_empty_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = LogConfig {
+            path: tmp.path().into(),
+            ..Default::default()
+        };
+        let now = at(4);
+        let mut log = LogSink::open_at(&cfg, "COM3", now).unwrap();
+        log.feed(Dir::Rx, b"\n\rfirst\n\r\r\nsecond\r\n\n", now)
+            .unwrap();
+        log.finish(now).unwrap();
+        assert_eq!(
+            fs::read_to_string(cfg.path.join("COM3-20261204-191000.log")).unwrap(),
+            "[2026-12-04 19:10:00.000] first\n[2026-12-04 19:10:00.000] second\n"
         );
     }
 }
