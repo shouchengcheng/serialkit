@@ -137,26 +137,71 @@ impl SerialKit {
                     }
                 }
                 SessionEvent::Transfer { id, progress } => {
+                    let workflow = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == Some(id))
+                        .is_some_and(|tab| tab.workflow_running);
                     if let Some(tab) = self.tab(id) {
                         tab.transfer.progress(progress);
                     }
+                    let pct = progress
+                        .sent
+                        .saturating_mul(100)
+                        .checked_div(progress.total)
+                        .unwrap_or(0)
+                        .min(100);
+                    self.notice = if workflow {
+                        format!(
+                            "工作流：Xmodem 传输 {pct}%（{} / {} 字节）",
+                            progress.sent, progress.total
+                        )
+                    } else {
+                        format!(
+                            "Xmodem 传输 {pct}%（{} / {} 字节）",
+                            progress.sent, progress.total
+                        )
+                    };
                 }
                 SessionEvent::TransferStep { id, msg, ts } => {
+                    let workflow = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == Some(id))
+                        .is_some_and(|tab| tab.workflow_running);
                     if let Some(tab) = self.tab(id) {
-                        tab.transfer.step(msg, ts);
+                        tab.transfer.step(msg.clone(), ts);
+                    }
+                    // Keep handshake/status text visible before the first Progress event.
+                    if workflow {
+                        self.notice = format!("工作流：Xmodem · {msg}");
                     }
                 }
                 SessionEvent::TransferDone { id } => {
+                    let workflow = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == Some(id))
+                        .is_some_and(|tab| tab.workflow_running);
                     if let Some(tab) = self.tab(id) {
                         tab.transfer.finish("传输完成".into());
                     }
-                    self.notice = "传输完成".into();
+                    if !workflow {
+                        self.notice = "传输完成".into();
+                    }
                 }
                 SessionEvent::TransferFailed { id, msg } => {
+                    let workflow = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == Some(id))
+                        .is_some_and(|tab| tab.workflow_running);
                     if let Some(tab) = self.tab(id) {
                         tab.transfer.finish(msg.clone());
                     }
-                    self.notice = format!("传输未完成：{msg}");
+                    if !workflow {
+                        self.notice = format!("传输未完成：{msg}");
+                    }
                 }
                 SessionEvent::LogChanged { id, enabled } => {
                     if let Some(tab) = self.tab(id) {
