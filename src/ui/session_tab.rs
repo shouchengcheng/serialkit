@@ -29,10 +29,16 @@ pub struct SessionTab {
     search: String,
     search_regex: bool,
     show_settings: bool,
-    /// 选择期间冻结显示：(冻结时的总行数, 可见行范围, 已合并文本)
-    frozen: Option<(usize, std::ops::Range<usize>, egui::text::LayoutJob)>,
+    /// 选择期间冻结：锁住行数并暂停自动滚动；拖选中才锁可见区文本快照。
+    frozen: Option<FrozenView>,
     /// 最近一次非空选区文本，避免 egui 在右键按下时重置选区导致复制错误内容
     selected_text: Option<String>,
+}
+
+/// 拖选时用 `snapshot` 稳住当前页文本；松开后清空快照，滚动可换页，仍暂停自动滚动。
+struct FrozenView {
+    total: usize,
+    snapshot: Option<(std::ops::Range<usize>, egui::text::LayoutJob)>,
 }
 
 impl SessionTab {
@@ -496,6 +502,7 @@ impl SessionTab {
                     let hovered = ui.rect_contains_pointer(rx_rect);
                     let (
                         primary_pressed,
+                        primary_down,
                         primary_released,
                         secondary_pressed,
                         secondary_down,
@@ -504,6 +511,7 @@ impl SessionTab {
                     ) = ui.input(|i| {
                         (
                             i.pointer.primary_pressed(),
+                            i.pointer.primary_down(),
                             i.pointer.primary_released(),
                             i.pointer.secondary_pressed(),
                             i.pointer.secondary_down(),
@@ -512,10 +520,13 @@ impl SessionTab {
                         )
                     });
                     if hovered && primary_pressed {
-                        self.frozen = Some((total, 0..0, Default::default()));
+                        self.frozen = Some(FrozenView {
+                            total,
+                            snapshot: None,
+                        });
                         self.selected_text = None;
                     }
-                    let total = self.frozen.as_ref().map_or(total, |f| f.0);
+                    let total = self.frozen.as_ref().map_or(total, |f| f.total);
                     if total == 0 {
                         ui.label(
                             egui::RichText::new(if filter.is_some() {
@@ -533,21 +544,31 @@ impl SessionTab {
                             .stick_to_bottom(self.autoscroll && self.frozen.is_none())
                             .show_rows(ui, row_height, total, |ui, rows| {
                                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    let job = if let Some((_, _, frozen_job)) = &self.frozen {
-                                        if !frozen_job.text.is_empty() {
-                                            frozen_job.clone()
-                                        } else {
-                                            self.merge_rows(ui, rows.clone(), filter.as_deref())
-                                        }
-                                    } else {
-                                        self.merge_rows(ui, rows.clone(), filter.as_deref())
+                                    let reuse = match &self.frozen {
+                                        Some(frozen) if primary_down => frozen
+                                            .snapshot
+                                            .as_ref()
+                                            .filter(|(range, job)| {
+                                                *range == rows && !job.text.is_empty()
+                                            })
+                                            .map(|(_, job)| job.clone()),
+                                        _ => None,
                                     };
-                                    if let Some(f) = &mut self.frozen {
-                                        if f.2.text.is_empty() {
-                                            f.1 = rows;
-                                            f.2 = job.clone();
+                                    let job = if let Some(job) = reuse {
+                                        job
+                                    } else {
+                                        let job =
+                                            self.merge_rows(ui, rows.clone(), filter.as_deref());
+                                        if let Some(frozen) = &mut self.frozen {
+                                            if primary_down {
+                                                frozen.snapshot = Some((rows.clone(), job.clone()));
+                                            } else {
+                                                // 选区已松开：不锁页内快照，滚动才能换页。
+                                                frozen.snapshot = None;
+                                            }
                                         }
-                                    }
+                                        job
+                                    };
                                     let mut text_ref = job.text.as_str();
                                     let mut layouter =
                                         |ui: &egui::Ui, _text: &str, wrap_width: f32| {
@@ -588,11 +609,14 @@ impl SessionTab {
                         self.frozen = None;
                         self.selected_text = None;
                         ui.ctx().request_repaint();
-                    } else if primary_released
-                        && self.selected_text.is_none()
-                        && self.frozen.is_some()
-                    {
-                        self.frozen = None;
+                    } else if primary_released {
+                        // 在 TextEdit 更新完选区后再处理：有选区则只丢快照以便滚动换页。
+                        if let Some(frozen) = &mut self.frozen {
+                            frozen.snapshot = None;
+                        }
+                        if self.selected_text.is_none() {
+                            self.frozen = None;
+                        }
                         ui.ctx().request_repaint();
                     }
                     if self.frozen.is_some() {
@@ -604,7 +628,7 @@ impl SessionTab {
                             |ui| {
                                 theme::status_pill(
                                     ui,
-                                    "⏸ 选择中已暂停 · 右键复制 / Esc 恢复",
+                                    "⏸ 选择中已暂停 · 可滚动 · 右键复制 / Esc 恢复",
                                     p.amber,
                                     p.amber_bg,
                                 );
