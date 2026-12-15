@@ -16,6 +16,7 @@ choices!(StopBits, One, Two);
 choices!(Parity, None, Odd, Even);
 choices!(FlowControl, None, Software, Hardware);
 choices!(PayloadFormat, Text, Hex);
+choices!(QuickMode, Once, Workflow);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,9 +64,11 @@ impl Default for LogConfig {
 #[serde(default)]
 pub struct QuickButton {
     pub label: String,
+    pub mode: QuickMode,
     pub payload: String,
     pub format: PayloadFormat,
     pub append_crlf: bool,
+    pub workflow: String,
     pub target: Option<String>,
 }
 impl QuickButton {
@@ -172,10 +175,13 @@ impl AppConfig {
         }
         Ok(env::current_exe()?.with_file_name("serialkit.toml"))
     }
-    pub fn load(path: &Path) -> io::Result<Self> {
+    pub fn load(path: &Path) -> io::Result<(Self, bool)> {
         match fs::read_to_string(path) {
-            Ok(s) => toml::from_str(&s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Ok(s) => toml::from_str(&s)
+                .map(|cfg| (cfg, false))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            // First run: caller should seed defaults and persist.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((Self::default(), true)),
             Err(e) => Err(e),
         }
     }
@@ -205,7 +211,9 @@ mod tests {
     fn config_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("sub/settings.toml");
-        assert_eq!(AppConfig::load(&path).unwrap(), AppConfig::default());
+        let (missing, first_run) = AppConfig::load(&path).unwrap();
+        assert!(first_run);
+        assert!(missing.quick_buttons.is_empty());
         let cfg = AppConfig {
             sessions: vec![SessionConfig {
                 port: PortConfig {
@@ -225,10 +233,36 @@ mod tests {
                 format: PayloadFormat::Hex,
                 target: Some("COM3".into()),
                 append_crlf: true,
+                ..QuickButton::default()
             }],
         };
         cfg.save(&path).unwrap();
-        assert_eq!(AppConfig::load(&path).unwrap(), cfg);
+        let (loaded, first_run) = AppConfig::load(&path).unwrap();
+        assert!(!first_run);
+        assert_eq!(loaded, cfg);
         assert!(!fs::read_to_string(path).unwrap().contains("max_size_mb"));
+    }
+
+    #[test]
+    fn empty_saved_list_is_not_marked_first_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        AppConfig::default().save(&path).unwrap();
+        let (cfg, first_run) = AppConfig::load(&path).unwrap();
+        assert!(!first_run);
+        assert!(cfg.quick_buttons.is_empty());
+    }
+
+    #[test]
+    fn legacy_quick_button_defaults_to_once() {
+        let button: QuickButton = toml::from_str(
+            r#"
+label = "旧按钮"
+payload = "AT\r\n"
+"#,
+        )
+        .unwrap();
+        assert_eq!(button.mode, QuickMode::Once);
+        assert!(button.workflow.is_empty());
     }
 }

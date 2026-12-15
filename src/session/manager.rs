@@ -152,6 +152,12 @@ impl SessionManager {
                 }
                 return Ok(());
             }
+            Command::StopWorkflow => {
+                // Abort an in-flight Xmodem step even though the command is deferred
+                // until transfer() returns to the main loop.
+                handle.flags.cancel.store(true, Ordering::Relaxed);
+                None
+            }
             Command::StartTransfer { .. } => {
                 if handle.state != SessionState::Open {
                     return Err(io::Error::new(
@@ -162,10 +168,16 @@ impl SessionManager {
                 handle.flags.cancel.store(false, Ordering::Relaxed);
                 Some(SessionState::Transferring)
             }
-            Command::Send(_) | Command::RunScript(_)
+            Command::Send(_) | Command::RunScript(_) | Command::RunWorkflow { .. }
                 if handle.state == SessionState::Reconnecting =>
             {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "串口正在重连"));
+            }
+            Command::RunWorkflow { .. } if handle.state == SessionState::Transferring => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "传输进行中，不能启动工作流",
+                ));
             }
             _ => None,
         };
@@ -212,6 +224,16 @@ impl SessionManager {
                     } else {
                         SessionState::Reconnecting
                     };
+                }
+            }
+            SessionEvent::Transfer { id, .. } | SessionEvent::TransferStep { id, .. } => {
+                if let Some(h) = self
+                    .sessions
+                    .get_mut(&id)
+                    .filter(|h| h.state == SessionState::Open)
+                {
+                    // Workflow-driven transfer() never goes through StartTransfer routing.
+                    h.state = SessionState::Transferring;
                 }
             }
             SessionEvent::TransferDone { id } | SessionEvent::TransferFailed { id, .. } => {
@@ -413,6 +435,64 @@ mod tests {
         assert_eq!(
             &capture.writes()[capture.writes().len() - 2..],
             [b"first".to_vec(), b"second".to_vec()]
+        );
+    }
+
+    #[test]
+    fn workflow_expect_resends_then_matches() {
+        use super::super::workflow::parse;
+        let mut mgr = SessionManager::default();
+        // First write (initial send) gets noise; second write (interval resend) gets PONG.
+        let t = MockTransport::scripted(&[], [b"noise".to_vec(), b"noise PONG ok".to_vec()]);
+        let capture = t.capture();
+        let id = mgr.open_with_transport("wf".into(), t).unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Opened { .. }));
+        mgr.route(
+            id,
+            Command::RunWorkflow {
+                steps: parse(
+                    r#"send "PING\r\n"
+expect /PONG/ interval=40 timeout=2000"#,
+                )
+                .unwrap(),
+                firmware: None,
+            },
+        )
+        .unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::WorkflowDone { .. }));
+        assert!(
+            capture
+                .writes()
+                .iter()
+                .filter(|w| w.as_slice() == b"PING\r\n")
+                .count()
+                >= 2
+        );
+    }
+
+    #[test]
+    fn workflow_expect_timeout_fails() {
+        use super::super::workflow::parse;
+        let mut mgr = SessionManager::default();
+        let id = mgr
+            .open_with_transport("wf-timeout".into(), MockTransport::default())
+            .unwrap();
+        until(&mut mgr, |e| matches!(e, SessionEvent::Opened { .. }));
+        mgr.route(
+            id,
+            Command::RunWorkflow {
+                steps: parse(
+                    r#"send "X"
+expect /NEVER/ timeout=80"#,
+                )
+                .unwrap(),
+                firmware: None,
+            },
+        )
+        .unwrap();
+        until(
+            &mut mgr,
+            |e| matches!(e, SessionEvent::WorkflowFailed { msg, .. } if msg.contains("超时")),
         );
     }
     #[test]

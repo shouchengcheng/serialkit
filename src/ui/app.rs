@@ -5,8 +5,11 @@ use super::{
 };
 use eframe::egui;
 use serialkit::{
-    config::{AppConfig, QuickButton, SessionConfig},
-    session::{Command, SessionEvent, SessionId, SessionManager, SessionState},
+    config::{AppConfig, QuickButton, QuickMode, SessionConfig},
+    session::{
+        workflow::{self, needs_firmware},
+        Command, SessionEvent, SessionId, SessionManager, SessionState,
+    },
 };
 use std::{fs, path::PathBuf};
 
@@ -72,7 +75,7 @@ impl SerialKit {
                 notice = format!("无法定位配置文件：{e}");
             })
             .ok();
-        let mut cfg = cfg_path
+        let (mut cfg, first_run) = cfg_path
             .as_deref()
             .and_then(|path| {
                 AppConfig::load(path)
@@ -81,13 +84,19 @@ impl SerialKit {
                     })
                     .ok()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| (AppConfig::default(), false));
         if cfg.sessions.is_empty() {
             cfg.sessions.push(SessionConfig::default());
         }
+        let mut seeded = false;
+        if first_run && cfg.quick_buttons.is_empty() {
+            cfg.quick_buttons
+                .push(workflow::default_calibration_button());
+            seeded = true;
+        }
         let mut ports = Vec::new();
         refresh_ports(&mut ports, &mut notice);
-        Self {
+        let mut app = Self {
             cfg_path,
             tabs: cfg.sessions.into_iter().map(SessionTab::new).collect(),
             active: 0,
@@ -98,7 +107,11 @@ impl SerialKit {
             manager: SessionManager::new(move || ctx.request_repaint()),
             ports,
             notice,
+        };
+        if seeded {
+            app.save_config();
         }
+        app
     }
     fn save_config(&mut self) {
         if let Some(path) = &self.cfg_path {
@@ -156,6 +169,7 @@ impl SerialKit {
                         tab.logging = false;
                         tab.periodic = false;
                         tab.script.running = false;
+                        tab.workflow_running = false;
                     }
                 }
                 SessionEvent::Reconnecting { msg, .. } => self.notice = msg,
@@ -164,6 +178,20 @@ impl SerialKit {
                     if let Some(tab) = self.tab(id) {
                         tab.script.running = running;
                     }
+                }
+                SessionEvent::WorkflowRunning { id, running } => {
+                    if let Some(tab) = self.tab(id) {
+                        tab.workflow_running = running;
+                    }
+                }
+                SessionEvent::WorkflowStep { msg, .. } => {
+                    self.notice = format!("工作流：{msg}");
+                }
+                SessionEvent::WorkflowDone { .. } => {
+                    self.notice = "工作流完成".into();
+                }
+                SessionEvent::WorkflowFailed { msg, .. } => {
+                    self.notice = format!("工作流失败：{msg}");
                 }
                 SessionEvent::Error { msg, .. } => self.notice = msg,
                 SessionEvent::Opened { .. } | SessionEvent::Tx { .. } => {}
@@ -190,6 +218,12 @@ impl SerialKit {
             self.notice = "快捷按钮的目标串口未打开".into();
             return;
         };
+        match button.mode {
+            QuickMode::Workflow => self.quick_workflow(id, button),
+            QuickMode::Once => self.quick_once(id, button),
+        }
+    }
+    fn quick_once(&mut self, id: SessionId, button: QuickButton) {
         let data = match button.bytes() {
             Ok(data) => data,
             Err(e) => {
@@ -214,6 +248,57 @@ impl SerialKit {
             _ => self.notice = "目标串口未就绪".into(),
         }
     }
+    fn quick_workflow(&mut self, id: SessionId, button: QuickButton) {
+        if self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == Some(id))
+            .is_some_and(|tab| tab.workflow_running)
+        {
+            report(
+                self.manager.route(id, Command::StopWorkflow),
+                &mut self.notice,
+            );
+            if self.notice.is_empty() {
+                self.notice = format!("已停止工作流「{}」", button.label);
+            }
+            return;
+        }
+        if self.manager.state(id) != Some(SessionState::Open) {
+            self.notice = "目标串口未就绪".into();
+            return;
+        }
+        let steps = match workflow::parse(&button.workflow) {
+            Ok(steps) if !steps.is_empty() => steps,
+            Ok(_) => {
+                self.notice = "工作流不能为空".into();
+                return;
+            }
+            Err(e) => {
+                self.notice = e;
+                return;
+            }
+        };
+        let firmware = if needs_firmware(&steps) {
+            match rfd::FileDialog::new().set_title("选择固件文件").pick_file() {
+                Some(path) => Some(path),
+                None => {
+                    self.notice = "已取消选择固件".into();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        report(
+            self.manager
+                .route(id, Command::RunWorkflow { steps, firmware }),
+            &mut self.notice,
+        );
+        if self.notice.is_empty() {
+            self.notice = format!("已启动工作流「{}」", button.label);
+        }
+    }
 }
 
 fn notice_color(notice: &str, p: Palette) -> egui::Color32 {
@@ -228,7 +313,10 @@ fn notice_color(notice: &str, p: Palette) -> egui::Color32 {
         || notice.contains("不能为空")
     {
         p.red
-    } else if notice.contains("完成") || notice.contains("已重连") || notice.contains("已复制")
+    } else if notice.contains("完成")
+        || notice.contains("已重连")
+        || notice.contains("已复制")
+        || notice.contains("已匹配")
     {
         p.green
     } else {

@@ -1,6 +1,9 @@
 use super::theme::{self, Palette};
 use eframe::egui;
-use serialkit::config::{PayloadFormat, QuickButton};
+use serialkit::{
+    config::{PayloadFormat, QuickButton, QuickMode},
+    session::workflow,
+};
 
 #[derive(Default)]
 pub struct QuickBar {
@@ -29,7 +32,7 @@ impl QuickBar {
             });
         });
         ui.label(
-            egui::RichText::new("左键发送 · 右键编辑")
+            egui::RichText::new("左键运行 · 右键编辑")
                 .small()
                 .color(p.text_secondary),
         );
@@ -50,19 +53,43 @@ impl QuickBar {
                     );
                 }
                 for (index, button) in buttons.iter().enumerate() {
-                    let tip = match &button.target {
-                        Some(target) => format!("[{target}] {}", button.payload),
-                        None => button.payload.clone(),
+                    let tip = match button.mode {
+                        QuickMode::Once => match &button.target {
+                            Some(target) => format!("[{target}] {}", button.payload),
+                            None => button.payload.clone(),
+                        },
+                        QuickMode::Workflow => {
+                            let head = button
+                                .workflow
+                                .lines()
+                                .find(|line| {
+                                    let t = line.trim();
+                                    !t.is_empty() && !t.starts_with('#')
+                                })
+                                .unwrap_or("工作流")
+                                .trim();
+                            match &button.target {
+                                Some(target) => format!("[{target}] 工作流 · {head}"),
+                                None => format!("工作流 · {head}"),
+                            }
+                        }
                     };
                     let mut label = egui::text::LayoutJob::default();
                     let font = egui::TextStyle::Button.resolve(ui.style());
                     label.append(
                         &button.label,
                         0.0,
-                        egui::TextFormat::simple(font, p.text_primary),
+                        egui::TextFormat::simple(font.clone(), p.text_primary),
                     );
+                    let small = egui::TextStyle::Small.resolve(ui.style());
+                    if button.mode == QuickMode::Workflow {
+                        label.append(
+                            "  ⌁",
+                            0.0,
+                            egui::TextFormat::simple(small.clone(), p.accent),
+                        );
+                    }
                     if let Some(target) = &button.target {
-                        let small = egui::TextStyle::Small.resolve(ui.style());
                         label.append(
                             &format!("  {target}"),
                             0.0,
@@ -94,7 +121,7 @@ impl QuickBar {
             let mut finish = false;
             egui::Window::new("编辑快捷按钮")
                 .collapsible(false)
-                .default_width(380.0)
+                .default_width(420.0)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     ui.label(
@@ -104,33 +131,82 @@ impl QuickBar {
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.label)
-                            .hint_text("例如：查询版本")
+                            .hint_text("例如：校准升级")
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        theme::segmented(
-                            ui,
-                            p,
-                            &mut draft.format,
-                            &[(PayloadFormat::Text, "文本"), (PayloadFormat::Hex, "HEX")],
-                        );
-                        ui.checkbox(&mut draft.append_crlf, "追加 CRLF");
-                    });
-                    ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("发送内容")
+                        egui::RichText::new("模式")
                             .small()
                             .color(p.text_secondary),
                     );
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.payload)
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(r"发送内容；文本格式支持 \r \n \t \0 \\ \xHH"),
+                    theme::segmented(
+                        ui,
+                        p,
+                        &mut draft.mode,
+                        &[
+                            (QuickMode::Once, "单次发送"),
+                            (QuickMode::Workflow, "工作流"),
+                        ],
                     );
-                    if let Err(e) = draft.bytes() {
-                        ui.colored_label(p.red, e);
+                    ui.add_space(6.0);
+                    match draft.mode {
+                        QuickMode::Once => {
+                            ui.horizontal(|ui| {
+                                theme::segmented(
+                                    ui,
+                                    p,
+                                    &mut draft.format,
+                                    &[
+                                        (PayloadFormat::Text, "文本"),
+                                        (PayloadFormat::Hex, "HEX"),
+                                    ],
+                                );
+                                ui.checkbox(&mut draft.append_crlf, "追加 CRLF");
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("发送内容")
+                                    .small()
+                                    .color(p.text_secondary),
+                            );
+                            ui.add(
+                                egui::TextEdit::multiline(&mut draft.payload)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(r"发送内容；文本格式支持 \r \n \t \0 \\ \xHH"),
+                            );
+                            if let Err(e) = draft.bytes() {
+                                ui.colored_label(p.red, e);
+                            }
+                        }
+                        QuickMode::Workflow => {
+                            ui.label(
+                                egui::RichText::new(
+                                    "工作流 DSL：send / delay / expect / xmodem",
+                                )
+                                .small()
+                                .color(p.text_secondary),
+                            );
+                            ui.add(
+                                egui::TextEdit::multiline(&mut draft.workflow)
+                                    .desired_rows(10)
+                                    .desired_width(f32::INFINITY)
+                                    .code_editor()
+                                    .hint_text(
+                                        "send \"AT\\r\\n\"\nexpect /OK/ interval=1000\nxmodem block=1024",
+                                    ),
+                            );
+                            match workflow::parse(&draft.workflow) {
+                                Ok(steps) if steps.is_empty() => {
+                                    ui.colored_label(p.red, "工作流不能为空");
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    ui.colored_label(p.red, e);
+                                }
+                            }
+                        }
                     }
                     ui.add_space(6.0);
                     ui.label(
@@ -150,7 +226,12 @@ impl QuickBar {
                         draft.target = (!target.is_empty()).then_some(target);
                     }
                     let valid = !draft.label.trim().is_empty()
-                        && draft.bytes().is_ok_and(|bytes| !bytes.is_empty());
+                        && match draft.mode {
+                            QuickMode::Once => draft.bytes().is_ok_and(|bytes| !bytes.is_empty()),
+                            QuickMode::Workflow => {
+                                workflow::parse(&draft.workflow).is_ok_and(|steps| !steps.is_empty())
+                            }
+                        };
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(4.0);

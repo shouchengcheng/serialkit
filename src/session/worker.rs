@@ -1,4 +1,8 @@
-use super::{script::ScriptStep, Command, SessionEvent, SessionId};
+use super::{
+    script::ScriptStep,
+    workflow::{WorkflowStep, EXPECT_WINDOW_LIMIT},
+    Command, SessionEvent, SessionId,
+};
 use crate::{
     config::LogConfig,
     log::{Dir, LogSink},
@@ -12,7 +16,7 @@ use chrono::Local;
 use std::{
     collections::VecDeque,
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
@@ -102,6 +106,7 @@ struct Worker {
     deferred: VecDeque<Command>,
     periodic: Option<Periodic>,
     script: Option<Script>,
+    workflow: Option<Workflow>,
 }
 
 struct Periodic {
@@ -113,6 +118,24 @@ struct Periodic {
 struct Script {
     steps: std::vec::IntoIter<ScriptStep>,
     wait: Option<(Instant, Duration)>,
+}
+
+struct Workflow {
+    steps: VecDeque<WorkflowStep>,
+    firmware: Option<PathBuf>,
+    last_send: Option<Vec<u8>>,
+    delay: Option<(Instant, Duration)>,
+    expect: Option<ExpectState>,
+}
+
+struct ExpectState {
+    pattern: String,
+    regex: regex::Regex,
+    interval: Option<Duration>,
+    timeout: Option<Duration>,
+    started: Instant,
+    last_interval: Instant,
+    window: Vec<u8>,
 }
 pub(super) fn run(
     mut open: impl FnMut() -> io::Result<Box<dyn Transport>>,
@@ -131,6 +154,7 @@ pub(super) fn run(
         deferred: VecDeque::new(),
         periodic: None,
         script: None,
+        workflow: None,
     };
     let id = w.events.id;
     let mut reconnecting = false;
@@ -169,6 +193,7 @@ pub(super) fn run(
         }
         w.with_log(|log| log.event(&format!("串口断开：{e}"), Local::now()));
         w.stop_script();
+        w.fail_workflow("串口断开，工作流已中止");
         if !auto_reconnect {
             w.events.error(format!("串口断开：{e}"));
             break;
@@ -270,10 +295,12 @@ impl Worker {
                         msg: "串口断开，无法开始传输".into(),
                     });
                 }
-                Ok(Command::Send(_) | Command::RunScript(_)) => {
+                Ok(Command::Send(_) | Command::RunScript(_) | Command::RunWorkflow { .. }) => {
                     self.events.error("串口正在重连，未发送命令");
                 }
-                Ok(Command::StopScript | Command::CancelTransfer) => {}
+                Ok(Command::StopScript) => {}
+                Ok(Command::StopWorkflow) => self.stop_workflow(),
+                Ok(Command::CancelTransfer) => {}
             }
         }
     }
@@ -307,6 +334,64 @@ impl Worker {
         }
     }
 
+    fn workflow_running(&self, running: bool) {
+        self.events.emit(SessionEvent::WorkflowRunning {
+            id: self.events.id,
+            running,
+        });
+    }
+
+    fn workflow_step(&self, msg: impl Into<String>) {
+        self.events.emit(SessionEvent::WorkflowStep {
+            id: self.events.id,
+            msg: msg.into(),
+        });
+    }
+
+    fn stop_workflow(&mut self) {
+        if self.workflow.take().is_some() {
+            self.flags.cancel.store(true, Ordering::Relaxed);
+            self.workflow_running(false);
+        }
+    }
+
+    fn fail_workflow(&mut self, msg: impl Into<String>) {
+        if self.workflow.take().is_some() {
+            let msg = msg.into();
+            self.events.emit(SessionEvent::WorkflowFailed {
+                id: self.events.id,
+                msg,
+            });
+            self.workflow_running(false);
+        }
+    }
+
+    fn finish_workflow(&mut self) {
+        if self.workflow.take().is_some() {
+            self.events
+                .emit(SessionEvent::WorkflowDone { id: self.events.id });
+            self.workflow_running(false);
+        }
+    }
+
+    fn start_workflow(&mut self, steps: Vec<WorkflowStep>, firmware: Option<PathBuf>) {
+        self.stop_script();
+        self.stop_workflow();
+        self.flags.cancel.store(false, Ordering::Relaxed);
+        if steps.is_empty() {
+            return;
+        }
+        self.workflow = Some(Workflow {
+            steps: steps.into(),
+            firmware,
+            last_send: None,
+            delay: None,
+            expect: None,
+        });
+        self.workflow_running(true);
+        self.workflow_step("工作流已启动");
+    }
+
     fn send(&mut self, t: &mut dyn Transport, data: Vec<u8>) -> io::Result<()> {
         match t.write_all(&data) {
             Ok(()) => transmit(&mut self.log, &self.events, data, false),
@@ -316,6 +401,20 @@ impl Worker {
             Err(e) => return Err(e),
         }
         Ok(())
+    }
+
+    fn feed_workflow_rx(&mut self, data: &[u8]) {
+        let Some(workflow) = &mut self.workflow else {
+            return;
+        };
+        let Some(expect) = &mut workflow.expect else {
+            return;
+        };
+        expect.window.extend_from_slice(data);
+        if expect.window.len() > EXPECT_WINDOW_LIMIT {
+            let overflow = expect.window.len() - EXPECT_WINDOW_LIMIT;
+            expect.window.drain(..overflow);
+        }
     }
 
     fn scheduled(&mut self, t: &mut dyn Transport) -> io::Result<()> {
@@ -343,8 +442,152 @@ impl Worker {
                 None => self.stop_script(),
             }
         }
+        self.advance_workflow(t)?;
         Ok(())
     }
+
+    fn advance_workflow(&mut self, t: &mut dyn Transport) -> io::Result<()> {
+        loop {
+            if self.workflow.is_none() {
+                return Ok(());
+            }
+            if self.workflow.as_ref().is_some_and(|w| {
+                w.delay
+                    .is_some_and(|(started, delay)| started.elapsed() < delay)
+            }) {
+                return Ok(());
+            }
+            if let Some(workflow) = self.workflow.as_mut() {
+                workflow.delay = None;
+            }
+
+            if self.workflow.as_ref().is_some_and(|w| w.expect.is_some()) {
+                match self.poll_expect(t)? {
+                    ExpectPoll::Waiting => return Ok(()),
+                    ExpectPoll::Matched => {
+                        self.workflow_step("应答已匹配");
+                        continue;
+                    }
+                    ExpectPoll::Failed(msg) => {
+                        self.fail_workflow(msg);
+                        return Ok(());
+                    }
+                }
+            }
+
+            let next = self.workflow.as_mut().and_then(|w| w.steps.pop_front());
+            let Some(step) = next else {
+                self.finish_workflow();
+                return Ok(());
+            };
+            match step {
+                WorkflowStep::Send(data) => {
+                    self.workflow_step(format!("发送 {} 字节", data.len()));
+                    if let Some(workflow) = self.workflow.as_mut() {
+                        workflow.last_send = Some(data.clone());
+                    }
+                    self.send(t, data)?;
+                }
+                WorkflowStep::Delay(delay) => {
+                    self.workflow_step(format!("等待 {} ms", delay.as_millis()));
+                    if let Some(workflow) = self.workflow.as_mut() {
+                        workflow.delay = Some((Instant::now(), delay));
+                    }
+                    return Ok(());
+                }
+                WorkflowStep::Expect {
+                    pattern,
+                    regex,
+                    interval,
+                    timeout,
+                } => {
+                    let detail = match (interval, timeout) {
+                        (Some(i), Some(t)) => {
+                            format!("interval={}ms timeout={}ms", i.as_millis(), t.as_millis())
+                        }
+                        (Some(i), None) => format!("interval={}ms", i.as_millis()),
+                        (None, Some(t)) => format!("timeout={}ms", t.as_millis()),
+                        (None, None) => "直到匹配或停止".into(),
+                    };
+                    self.workflow_step(format!("等待匹配 /{pattern}/ ({detail})"));
+                    let now = Instant::now();
+                    if let Some(workflow) = self.workflow.as_mut() {
+                        workflow.expect = Some(ExpectState {
+                            pattern,
+                            regex,
+                            interval,
+                            timeout,
+                            started: now,
+                            last_interval: now,
+                            window: Vec::new(),
+                        });
+                    }
+                    return Ok(());
+                }
+                WorkflowStep::Xmodem { block_size } => {
+                    let Some(path) = self.workflow.as_ref().and_then(|w| w.firmware.clone()) else {
+                        self.fail_workflow("工作流缺少固件路径");
+                        return Ok(());
+                    };
+                    self.workflow_step(format!("开始 Xmodem：{}", path.display()));
+                    let started = Instant::now();
+                    let ok = self.transfer(t, &path, block_size)?;
+                    self.restart_periodic_timer();
+                    if let Some(workflow) = self.workflow.as_mut() {
+                        if let Some((clock, _)) = workflow.delay.as_mut() {
+                            *clock += started.elapsed();
+                        }
+                    }
+                    if !ok {
+                        self.fail_workflow("Xmodem 传输失败");
+                        return Ok(());
+                    }
+                    self.workflow_step("Xmodem 传输完成");
+                }
+            }
+        }
+    }
+
+    fn poll_expect(&mut self, t: &mut dyn Transport) -> io::Result<ExpectPoll> {
+        let resend = {
+            let Some(workflow) = self.workflow.as_mut() else {
+                return Ok(ExpectPoll::Waiting);
+            };
+            let Some(expect) = workflow.expect.as_mut() else {
+                return Ok(ExpectPoll::Waiting);
+            };
+            if expect
+                .timeout
+                .is_some_and(|timeout| expect.started.elapsed() >= timeout)
+            {
+                let pattern = expect.pattern.clone();
+                workflow.expect = None;
+                return Ok(ExpectPoll::Failed(format!("等待匹配 /{pattern}/ 超时")));
+            }
+            if expect
+                .regex
+                .is_match(&String::from_utf8_lossy(&expect.window))
+            {
+                workflow.expect = None;
+                return Ok(ExpectPoll::Matched);
+            }
+            if expect
+                .interval
+                .is_some_and(|interval| expect.last_interval.elapsed() >= interval)
+            {
+                expect.last_interval = Instant::now();
+                workflow.last_send.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(data) = resend {
+            self.workflow_step(format!("重发 {} 字节", data.len()));
+            self.send(t, data)?;
+        }
+        Ok(ExpectPoll::Waiting)
+    }
+
     fn run(&mut self, t: &mut dyn Transport) -> io::Result<()> {
         let mut buf = [0; READ_SIZE];
         while !self.flags.close.load(Ordering::Relaxed) {
@@ -379,9 +622,16 @@ impl Worker {
                         }
                     }
                     Command::StopScript => self.stop_script(),
+                    Command::RunWorkflow { steps, firmware } => {
+                        self.start_workflow(steps, firmware);
+                    }
+                    Command::StopWorkflow => {
+                        self.flags.cancel.store(true, Ordering::Relaxed);
+                        self.stop_workflow();
+                    }
                     Command::StartTransfer { path, block_size } => {
                         let started = Instant::now();
-                        self.transfer(t, &path, block_size)?;
+                        let _ = self.transfer(t, &path, block_size)?;
                         self.restart_periodic_timer();
                         if let Some((clock, _)) = self.script.as_mut().and_then(|s| s.wait.as_mut())
                         {
@@ -402,6 +652,7 @@ impl Worker {
             let now = Local::now();
             if n != 0 {
                 self.with_log(|log| log.feed(Dir::Rx, &buf[..n], now));
+                self.feed_workflow_rx(&buf[..n]);
                 self.events.receive(&buf[..n], now);
             } else if self.log.is_some() {
                 self.with_log(|log| log.tick(now));
@@ -414,7 +665,7 @@ impl Worker {
         t: &mut dyn Transport,
         path: &Path,
         block_size: BlockSize,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let id = self.events.id;
         let mut disconnect = None;
         self.with_log(|log| log.event(&format!("开始传输：{}", path.display()), Local::now()));
@@ -491,12 +742,22 @@ impl Worker {
             };
             log.event(&msg, Local::now())
         });
+        let ok = result.is_ok();
         self.events.emit(match result {
             Ok(()) => SessionEvent::TransferDone { id },
             Err(msg) => SessionEvent::TransferFailed { id, msg },
         });
-        disconnect.map_or(Ok(()), Err)
+        match disconnect {
+            Some(err) => Err(err),
+            None => Ok(ok),
+        }
     }
+}
+
+enum ExpectPoll {
+    Waiting,
+    Matched,
+    Failed(String),
 }
 
 fn transmit(log: &mut Option<LogSink>, events: &Emitter, data: Vec<u8>, during_transfer: bool) {

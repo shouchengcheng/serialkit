@@ -1,6 +1,7 @@
 mod manager;
 pub mod script;
 mod worker;
+pub mod workflow;
 
 pub use manager::SessionManager;
 
@@ -11,6 +12,7 @@ use crate::{
 use chrono::{DateTime, Local};
 use script::ScriptStep;
 use std::{path::PathBuf, time::Duration};
+use workflow::WorkflowStep;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SessionId(u64);
@@ -27,6 +29,11 @@ pub enum Command {
     SetPeriodic(Option<(Vec<u8>, Duration)>),
     RunScript(Vec<ScriptStep>),
     StopScript,
+    RunWorkflow {
+        steps: Vec<WorkflowStep>,
+        firmware: Option<PathBuf>,
+    },
+    StopWorkflow,
     Close,
 }
 
@@ -45,6 +52,21 @@ pub enum SessionEvent {
     ScriptRunning {
         id: SessionId,
         running: bool,
+    },
+    WorkflowRunning {
+        id: SessionId,
+        running: bool,
+    },
+    WorkflowStep {
+        id: SessionId,
+        msg: String,
+    },
+    WorkflowDone {
+        id: SessionId,
+    },
+    WorkflowFailed {
+        id: SessionId,
+        msg: String,
     },
     Rx {
         id: SessionId,
