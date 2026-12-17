@@ -40,12 +40,13 @@
 ```text
 # 校准进入 + 固件升级
 send "AT#ATECAL -S\r\n"
-expect /Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+/ interval=1000
+expect /Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+/ interval=300
 send "AT#UpdateFW\r\n"
 xmodem block=1024
+send "AT#Reboot\r\n"
 ```
 
-  含义：每秒重发校准探测直到正则匹配（版本号可变）；再发升级命令并启动 Xmodem（协议内部等待设备 `'C'`）。
+  含义：每 300 ms 重发校准探测直到正则匹配（版本号可变）；再发升级命令并启动 Xmodem（协议内部等待设备 `'C'`）；传输完成后发送重启。
 - **搜索栏**位于接收区上方，下拉选择「匹配」或「正则」，只搜索当前显示缓冲中的内容；正则写错会在搜索栏里提示。
 - **日志格式**：每行 `[YYYY-MM-DD HH:MM:SS.mmm] 接收内容`；事件写成 `[YYYY-MM-DD HH:MM:SS.mmm] EVENT: 消息`，不记录发送（TX）。
 - **选中右键复制**：在接收区用鼠标拖选文本（可跨多行），在接收区内点右键即复制到剪贴板，状态栏提示“已复制选中内容”；`Ctrl+C` 同样可用。拖选期间显示会暂停刷新（数据照常接收和写日志）；松开后仍可滚动查看其它页，右键复制或按 Esc 后恢复自动滚动。
@@ -54,6 +55,22 @@ xmodem block=1024
 ## 文档与开发规则
 
 设计见 [docs/DESIGN.md](docs/DESIGN.md)，各功能的实施计划保存在 [docs/plans/](docs/plans/)。新增功能时必须同步更新设计文档和本 README，并先在 `docs/plans/` 写 plan，详见 [AGENTS.md](AGENTS.md)。
+
+## 串口升级小工具
+
+同仓库另有精简工具 **serialkit-upgrade**，只做快速自动升级：
+
+- 选择 COM、配置波特率、打开串口
+- 一个「校准升级」按钮（内置默认工作流：探测校准 → UpdateFW → Xmodem → Reboot）
+- 每次升级弹出固件文件选择；底部状态行显示步骤与传输进度
+- 无接收区 / 无快捷栏编辑
+
+```powershell
+cargo build --release --bin serialkit-upgrade
+./target/release/serialkit-upgrade
+```
+
+配置保存在 `%APPDATA%/serialkit/upgrade.toml`（或对应平台配置目录），仅记住上次端口与波特率。
 
 ## 构建
 

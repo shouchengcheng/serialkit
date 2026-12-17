@@ -7,9 +7,10 @@ use std::time::Duration;
 
 pub const DEFAULT_CALIBRATION_UPGRADE_DSL: &str = r#"# 校准进入 + 固件升级
 send "AT#ATECAL -S\r\n"
-expect /Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+/ interval=1000
+expect /Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+/ interval=300
 send "AT#UpdateFW\r\n"
 xmodem block=1024
+send "AT#Reboot\r\n"
 "#;
 
 pub fn default_calibration_button() -> QuickButton {
@@ -236,13 +237,14 @@ mod tests {
                         r"Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+"
                     )
                     .unwrap(),
-                    interval: Some(Duration::from_millis(1000)),
+                    interval: Some(Duration::from_millis(300)),
                     timeout: None,
                 },
                 WorkflowStep::Send(b"AT#UpdateFW\r\n".to_vec()),
                 WorkflowStep::Xmodem {
                     block_size: BlockSize::B1024
                 },
+                WorkflowStep::Send(b"AT#Reboot\r\n".to_vec()),
             ]
         );
         assert!(needs_firmware(&steps));

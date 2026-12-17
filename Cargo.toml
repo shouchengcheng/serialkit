@@ -5,6 +5,14 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "轻量跨平台串口助手（SecureCRT 串口功能替代）"
 
+[[bin]]
+name = "serialkit"
+path = "src/main.rs"
+
+[[bin]]
+name = "serialkit-upgrade"
+path = "src/bin/serialkit_upgrade/main.rs"
+
 [dependencies]
 serialport = "4"
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }

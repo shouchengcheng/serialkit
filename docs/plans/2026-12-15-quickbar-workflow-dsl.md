@@ -21,9 +21,10 @@
 
 ```text
 send "AT#ATECAL -S\r\n"
-expect /Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+/ interval=1000
+expect /Enter into Calibration Mode[\s\S]*?PRODUCT\s+\d+[\s\S]*?VERSION\s+\d+/ interval=300
 send "AT#UpdateFW\r\n"
 xmodem block=1024
+send "AT#Reboot\r\n"
 ```
 
 ### 主要改动文件

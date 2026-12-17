@@ -30,6 +30,8 @@
 
 **R10（日志）日志文件夹与自动命名**：用户只需输入或选择日志目录路径即可自动启用并保存日志，路径旁提供「开始记录 / 暂停记录」开关按钮随时启停（清空路径即停止记录），目录不存在时自动创建。文件按天命名为 `串口-YYYYMMDD.log`，日期取本地时间；串口名只取路径末段，非法字符和空白替换为 `_`，空名称用 `serial`。同一天多次打开或启停均追加写入同一文件；跨日先结束并刷新旧文件，再自动切换为新日期文件。不再按大小滚动或维护归档。`LogConfig.path` 保留 TOML 键名但改为目录；旧 `max_size_mb` 忽略，旧文件路径需手动改为目录。计划见 `docs/plans/2026-12-04-log-folder-naming.md`。
 
+**R12（新增）串口升级小工具**：同仓库第二二进制 `serialkit-upgrade`，极简窗口（COM、波特率、打开/关闭、单一「校准升级」按钮、状态行；无接收区）。复用 session worker 与默认工作流 DSL；点升级每次弹固件选择框；配置独立为 `upgrade.toml`（仅端口与波特率）。计划见 `docs/plans/2026-12-16-serialkit-upgrade-tool.md`。
+
 **R11（新增）快捷按钮工作流 DSL**：快捷按钮支持 `Once`（单次发送，兼容旧行为）与 `Workflow`（文本 DSL 编排）。DSL 语句：`send "..."`、`delay <ms>`、`expect /regex/ [interval=ms] [timeout=ms]`、`xmodem [block=128|1024]`、`#` 注释；`expect` 在 worker 的 RX 滑动窗口（上限 64 KiB）上匹配，写了 `interval` 则按间隔重发上一条 `send`，`timeout` 可选（省略则等到手动停止）。含 `xmodem` 的工作流在点击时弹文件选择框取得固件路径，再 `StartTransfer`；**不**在 DSL 里单独等待 `'C'`，以免吃掉协议握手字节。引擎位于 session worker（`Command::RunWorkflow` / `StopWorkflow`），UI 只负责解析校验、选文件与状态展示；Xmodem 进行中底部状态栏显示百分比与字节进度。首次无配置文件时种子化默认「校准升级」按钮（可编辑/删除；已有配置且列表为空则不回填），DSL 见 README「快捷工作流」示例与 `session/workflow.rs` 中 `DEFAULT_CALIBRATION_UPGRADE_DSL`。会话脚本对话框本期仍为 Send/Delay。计划见 `docs/plans/2026-12-15-quickbar-workflow-dsl.md`。
 
 ## 2. 实施难度评估
