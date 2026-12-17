@@ -29,6 +29,7 @@ pub struct SessionTab {
     search: String,
     search_regex: bool,
     show_settings: bool,
+    port_combo_open: bool,
     /// 选择期间冻结：锁住行数并暂停自动滚动；拖选中才锁可见区文本快照。
     frozen: Option<FrozenView>,
     /// 最近一次非空选区文本，避免 egui 在右键按下时重置选区导致复制错误内容
@@ -62,6 +63,7 @@ impl SessionTab {
             search: String::new(),
             search_regex: false,
             show_settings: false,
+            port_combo_open: false,
             frozen: None,
             selected_text: None,
         }
@@ -172,19 +174,32 @@ impl SessionTab {
                         }
                     }
                     ui.add_enabled_ui(state.is_none(), |ui| {
+                        let was_open = self.port_combo_open;
+                        let ir = {
+                            let cfg = &mut self.cfg.port;
+                            egui::ComboBox::from_id_salt("ports")
+                                .width(105.0)
+                                .selected_text(if cfg.port_name.is_empty() {
+                                    "选择串口"
+                                } else {
+                                    &cfg.port_name
+                                })
+                                .show_ui(ui, |ui| {
+                                    // 下拉刚展开时先刷新可用串口列表。
+                                    if !was_open {
+                                        super::app::refresh_ports(ports, notice);
+                                    }
+                                    for port in ports.clone() {
+                                        ui.selectable_value(
+                                            &mut cfg.port_name,
+                                            port.clone(),
+                                            port,
+                                        );
+                                    }
+                                })
+                        };
+                        self.port_combo_open = ir.inner.is_some();
                         let cfg = &mut self.cfg.port;
-                        egui::ComboBox::from_id_salt("ports")
-                            .width(105.0)
-                            .selected_text(if cfg.port_name.is_empty() {
-                                "选择串口"
-                            } else {
-                                &cfg.port_name
-                            })
-                            .show_ui(ui, |ui| {
-                                for port in ports.iter() {
-                                    ui.selectable_value(&mut cfg.port_name, port.clone(), port);
-                                }
-                            });
                         ui.add(
                             egui::TextEdit::singleline(&mut cfg.port_name)
                                 .hint_text("串口名称")

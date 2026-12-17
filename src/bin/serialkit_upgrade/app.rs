@@ -75,6 +75,7 @@ pub struct UpgradeApp {
     cfg_path: PathBuf,
     cfg: UpgradeConfig,
     ports: Vec<String>,
+    port_combo_open: bool,
     manager: SessionManager,
     session: Option<SessionId>,
     workflow_running: bool,
@@ -91,6 +92,7 @@ impl UpgradeApp {
             cfg_path,
             cfg,
             ports: Vec::new(),
+            port_combo_open: false,
             manager: SessionManager::new(move || ctx.request_repaint()),
             session: None,
             workflow_running: false,
@@ -296,7 +298,8 @@ impl eframe::App for UpgradeApp {
             ui.horizontal(|ui| {
                 ui.label("串口");
                 ui.add_enabled_ui(!connected, |ui| {
-                    egui::ComboBox::from_id_salt("upgrade_port")
+                    let was_open = self.port_combo_open;
+                    let ir = egui::ComboBox::from_id_salt("upgrade_port")
                         .selected_text(if self.cfg.port_name.is_empty() {
                             "请选择"
                         } else {
@@ -304,10 +307,15 @@ impl eframe::App for UpgradeApp {
                         })
                         .width(160.0)
                         .show_ui(ui, |ui| {
-                            for port in &self.ports {
+                            // 下拉刚展开的当帧先枚举串口，保证列表是最新的。
+                            if !was_open {
+                                self.refresh_ports();
+                            }
+                            for port in self.ports.clone() {
                                 ui.selectable_value(&mut self.cfg.port_name, port.clone(), port);
                             }
                         });
+                    self.port_combo_open = ir.inner.is_some();
                 });
                 if ui
                     .add_enabled(!connected, egui::Button::new("刷新"))
@@ -316,6 +324,9 @@ impl eframe::App for UpgradeApp {
                     self.refresh_ports();
                 }
             });
+            if connected {
+                self.port_combo_open = false;
+            }
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
