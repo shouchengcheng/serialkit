@@ -26,7 +26,9 @@
 |---|---|---|
 | 2026-12-01 | [选中右键自动复制](2026-12-01-right-click-copy.md) | R8 |
 | 2026-12-01 | [UI 界面布局审查与优化](2026-12-01-ui-layout-optimization.md) | R9 |
+| 2026-12-02 | [Xmodem 上传期间快捷按钮直接下发](2026-12-02-quickbar-during-xmodem.md) | R6 |
 | 2026-12-03 | [基于 Apple Design 规范重构 UI 界面](2026-12-03-apple-design-ui.md) | R10 |
+| 2026-12-04 | [日志只记接收内容、去掉 RX: 标签](2026-12-04-log-rx-only.md) | R2 |
 | 2026-12-04 | [日志文件夹与自动命名](2026-12-04-log-folder-naming.md) | R10（日志） |
 | 2026-12-15 | [快捷按钮工作流 DSL](2026-12-15-quickbar-workflow-dsl.md) | R11 |
 | 2026-12-16 | [串口升级小工具 serialkit-upgrade](2026-12-16-serialkit-upgrade-tool.md) | R12 |
