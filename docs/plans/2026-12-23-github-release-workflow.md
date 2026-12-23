@@ -31,8 +31,12 @@
 
 - 推送 `.github/workflows/release.yml` 与 tag `v0.1.0`，观察 GitHub Actions `Release` 工作流全部 5 个平台构建与发布通过，确认 Release 页面包含所有压缩包与 `SHA256SUMS.txt`。
 
-## 实施结果（完成后补）
+## 实施结果
 
-- 改动文件：待补充
-- 验证命令与结果：待补充
-- 遗留问题：待补充
+- 改动文件：
+  - `.github/workflows/release.yml`（新建）：5 平台构建与 GitHub Release 自动发布工作流
+  - `README.md`、`docs/DESIGN.md`（R14）、`docs/plans/README.md`、`docs/plans/2026-12-23-github-release-workflow.md`
+- 验证命令与结果：
+  - 推送 `v0.1.0` tag 触发 GitHub Actions Run `51290403511`，全部 5 个平台构建（`windows-x86_64`、`windows-i686`、`linux-x86_64`、`macos-aarch64`、`macos-x86_64`）与 `Publish GitHub Release` 均一次性通过。
+  - `gh release view v0.1.0` 确认已上传 6 个资产：`serialkit-v0.1.0-windows-x86_64.zip`、`serialkit-v0.1.0-windows-i686.zip`、`serialkit-v0.1.0-linux-x86_64.tar.gz`、`serialkit-v0.1.0-macos-aarch64.tar.gz`、`serialkit-v0.1.0-macos-x86_64.tar.gz`、`SHA256SUMS.txt`。
+- 遗留问题：无。
