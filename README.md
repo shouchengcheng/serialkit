@@ -78,7 +78,19 @@ cargo build --release --bin serialkit-upgrade
 
 配置保存在 `%APPDATA%/serialkit/upgrade.toml`（或对应平台配置目录），仅记住上次端口与波特率。
 
-## 构建
+## 下载与构建
+
+### 预编译版本（GitHub Releases）
+
+在 [Releases](https://github.com/shouchengcheng/serialkit/releases) 页面可直接下载各平台预编译包（每个压缩包均包含 `serialkit` 与 `serialkit-upgrade` 以及 `SHA256SUMS.txt` 校验）：
+
+- `windows-x86_64.zip` / `windows-i686.zip`：支持 Windows 7 SP1 及以上（静态 CRT + YY-Thunks，免装 VC 运行库）
+- `linux-x86_64.tar.gz`：Linux x64
+- `macos-aarch64.tar.gz` / `macos-x86_64.tar.gz`：macOS Apple Silicon / Intel
+
+推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）或在 Actions 页面手动触发 `Release` 工作流即可自动构建并发布上述全部平台产物。
+
+### 从源码构建
 
 ```powershell
 cargo build --release              # 同时构建 serialkit 与 serialkit-upgrade

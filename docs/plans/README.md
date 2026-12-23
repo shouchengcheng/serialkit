@@ -33,3 +33,4 @@
 | 2026-12-15 | [快捷按钮工作流 DSL](2026-12-15-quickbar-workflow-dsl.md) | R11 |
 | 2026-12-16 | [串口升级小工具 serialkit-upgrade](2026-12-16-serialkit-upgrade-tool.md) | R12 |
 | 2026-12-23 | [Windows 7 兼容构建](2026-12-23-win7-compatibility.md) | R13 |
+| 2026-12-23 | [GitHub Releases 多平台自动构建与发布](2026-12-23-github-release-workflow.md) | R14 |

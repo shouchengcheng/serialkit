@@ -36,6 +36,8 @@
 
 **R13（新增）Windows 7 兼容构建**：通过 `.cargo/config.toml` 为 Windows MSVC（x64/x86）启用静态 CRT（`+crt-static`）消除 `VCRUNTIME140.dll` / `api-ms-win-crt-*.dll` 依赖，并在 `build.rs` 中自动链接 `YY-Thunks`（`YY_Thunks_for_Win7.obj`）为 Rust 1.78+ `std` 与 GUI 依赖调用的 Win8/Win10+ API（如 `WaitOnAddress`、`ProcessPrng`、`GetSystemTimePreciseAsFileTime`、`shcore.dll` DPI API 等）提供运行时降级；同时在 Windows 字体列表中加入 `msyh.ttf` 适配 Win7 微软雅黑。支持 `YY_THUNKS` 本地路径、`YY_THUNKS_URL` 镜像地址与 `SERIALKIT_SKIP_WIN7_THUNKS=1` 开关，零新增 Cargo 依赖。计划见 `docs/plans/2026-12-23-win7-compatibility.md`。
 
+**R14（新增）GitHub Releases 多平台自动发布**：新增 `.github/workflows/release.yml`，推送 `v*` tag 或手动触发 `workflow_dispatch` 时在 GitHub Actions 原生构建 `windows-x86_64`、`windows-i686`（均含 Win7 兼容层）、`linux-x86_64`、`macos-aarch64`、`macos-x86_64` 五个平台包（内含 `serialkit` 与 `serialkit-upgrade`）并附带 `SHA256SUMS.txt` 发布到 GitHub Releases。计划见 `docs/plans/2026-12-23-github-release-workflow.md`。
+
 ## 2. 实施难度评估
 
 | 模块 | 难度 | 风险点 |
