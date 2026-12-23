@@ -1,0 +1,6 @@
+# Windows MSVC 静态链接 CRT，消除目标机缺少 VCRUNTIME140.dll / api-ms-win-crt-*.dll 的问题。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

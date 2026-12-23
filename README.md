@@ -30,6 +30,7 @@
 - [x] 接收区搜索栏：下拉切换普通匹配 / 正则
 - [x] 浅色 / 深色外观即时切换、可折叠参数栏与快捷栏显隐
 - [x] 独立精简串口升级小工具 `serialkit-upgrade`
+- [x] Windows 7（SP1）单文件兼容构建（静态 CRT + YY-Thunks，免装 VC 运行库）
 
 ## 使用说明
 
@@ -84,7 +85,10 @@ cargo build --release              # 同时构建 serialkit 与 serialkit-upgrad
 ./target/release/serialkit
 ```
 
-Linux 需要 `libudev-dev`、`pkg-config` 与 `libgtk-3-dev`（文件对话框后端，例如 `sudo apt install libudev-dev pkg-config libgtk-3-dev`），并把用户加入 `dialout` 组。
+- **Windows 7 兼容**：Windows MSVC 构建默认启用静态 CRT（`.cargo/config.toml`）并由 `build.rs` 自动下载并链接 `YY-Thunks`（`YY_Thunks_for_Win7.obj`），编译出的单文件 `.exe` 可直接拷贝到未安装 VC 运行库的 Windows 7 SP1 运行，不再报 `VCRUNTIME140.dll`、`api-ms-win-crt-*.dll`、`api-ms-win-core-synch-l1-2-0.dll`、`bcryptprimitives.dll` 等 DLL 缺失错误。
+  - 离线或 GitHub 访问受限时，可手动下载 `YY-Thunks-Objs.zip` 解压后设置环境变量 `YY_THUNKS=<目录或 .obj 路径>`，或通过 `YY_THUNKS_URL=<镜像地址>` 指定下载地址；若仅面向 Win10+ 且希望跳过，可设置 `SERIALKIT_SKIP_WIN7_THUNKS=1`。
+  - 界面使用 OpenGL 渲染，Win7 需显卡驱动支持 OpenGL 2.0+（老旧显卡或远程桌面环境可在 `.exe` 同目录放置 Mesa3D 软件版 `opengl32.dll`）。
+- **Linux**：需要 `libudev-dev`、`pkg-config` 与 `libgtk-3-dev`（文件对话框后端，例如 `sudo apt install libudev-dev pkg-config libgtk-3-dev`），并把用户加入 `dialout` 组。
 
 ## 许可证
 

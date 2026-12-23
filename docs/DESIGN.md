@@ -34,6 +34,8 @@
 
 **R12（新增）串口升级小工具**：同仓库第二二进制 `serialkit-upgrade`，极简窗口（COM、波特率、打开/关闭、单一「校准升级」按钮、状态行；无接收区；点开 COM 下拉框自动刷新可用串口）。复用 session worker 与默认工作流 DSL；点升级每次弹固件选择框；配置独立为 `upgrade.toml`（仅端口与波特率）。计划见 `docs/plans/2026-12-16-serialkit-upgrade-tool.md`。
 
+**R13（新增）Windows 7 兼容构建**：通过 `.cargo/config.toml` 为 Windows MSVC（x64/x86）启用静态 CRT（`+crt-static`）消除 `VCRUNTIME140.dll` / `api-ms-win-crt-*.dll` 依赖，并在 `build.rs` 中自动链接 `YY-Thunks`（`YY_Thunks_for_Win7.obj`）为 Rust 1.78+ `std` 与 GUI 依赖调用的 Win8/Win10+ API（如 `WaitOnAddress`、`ProcessPrng`、`GetSystemTimePreciseAsFileTime`、`shcore.dll` DPI API 等）提供运行时降级；同时在 Windows 字体列表中加入 `msyh.ttf` 适配 Win7 微软雅黑。支持 `YY_THUNKS` 本地路径、`YY_THUNKS_URL` 镜像地址与 `SERIALKIT_SKIP_WIN7_THUNKS=1` 开关，零新增 Cargo 依赖。计划见 `docs/plans/2026-12-23-win7-compatibility.md`。
+
 ## 2. 实施难度评估
 
 | 模块 | 难度 | 风险点 |
@@ -76,6 +78,8 @@
 ### 3.2 目录
 
 ```
+.cargo/config.toml                Windows MSVC 静态 CRT 配置（+crt-static）
+build.rs                          Windows MSVC 自动链接 YY-Thunks（Win7 API 兼容层）
 src/
   main.rs                         启动主程序 eframe（serialkit）
   lib.rs                          导出 core 模块

@@ -38,7 +38,11 @@ pub(super) fn refresh_ports(ports: &mut Vec<String>, notice: &mut String) {
 
 fn install_fonts(ctx: &egui::Context) {
     let paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"]
+        &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ]
     } else if cfg!(target_os = "macos") {
         &[
             "/System/Library/Fonts/PingFang.ttc",
